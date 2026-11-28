@@ -136,6 +136,11 @@ _DEFAULT_SETTINGS = {
     "video_cache_limit_mb": str(DEFAULT_VIDEO_CACHE_LIMIT_MB),
     "sync_interval_sec": str(DEFAULT_SYNC_INTERVAL_SEC),
     "preferred_lang": DEFAULT_PREFERRED_LANG,
+    "storage_profile": "balanced",
+    "auto_archive_videos": "1",
+    "screenshot_max_width": "0",
+    "active_uid": "",
+    "ui_lang": "auto",
 }
 
 

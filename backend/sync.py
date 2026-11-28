@@ -18,13 +18,17 @@ from .config import (
     DEFAULT_SYNC_INTERVAL_SEC,
     GAMES_ASSETS_DIR,
     PROFILE_ASSETS_DIR,
-    SCREENSHOTS_DIR,
     STATUS_POLL_SEC,
-    THUMBS_DIR,
     TROPHY_ASSETS_DIR,
-    VIDEOS_DIR,
 )
-from .db import db_session, finish_sync_run, get_int_setting, get_settings, set_setting, start_sync_run
+from .db import (
+    db_session,
+    finish_sync_run,
+    get_int_setting,
+    get_settings,
+    set_setting,
+    start_sync_run,
+)
 from .media import (
     convert_hero_image,
     convert_screenshot,
@@ -32,12 +36,12 @@ from .media import (
     process_video,
     repair_archived_videos,
 )
-from .parsers.appdb import parse_appdb
+from .parsers.appdb import parse_appdb, verify_sqlite_integrity
 from .parsers.npbind import parse_npbind
 from .parsers.t2pd import parse_trophy_states
 from .parsers.trophy_level import game_progress_pct
 from .parsers.ucp import parse_ucp_and_extract_icons
-from .ps5_client import EngineError, PS5Client
+from .providers import ConsoleProvider, ProviderError, create_provider, get_connection_config
 
 _TITLE_IN_PATH_RE = re.compile(r"/(PPSA\d{5}|CUSA\d{5})/")
 _NPWR_DIR_RE = re.compile(r"^NPWR\d{5}_\d{2}$")
@@ -93,38 +97,56 @@ def _media_id(ps5_path: str) -> str:
     return hashlib.sha256(ps5_path.encode("utf-8")).hexdigest()[:16]
 
 
-def probe_console(client: PS5Client | None = None) -> dict:
-    """Quick 30s status check for PS5 online status and currently running game."""
-    own_client = client is None
-    cli = client or PS5Client()
+def probe_console(provider: ConsoleProvider | None = None) -> dict:
+    """Lightweight status check for PS5 online status and currently running game."""
+    cfg = get_connection_config()
+    now = int(time.time())
+    if not cfg["configured"]:
+        _set_live(online=False, current_title="", last_probe_at=now)
+        return {"online": False, "current_title": "", "configured": False}
+
+    own_provider = provider is None
+    cli = provider or create_provider()
     try:
-        st = cli.probe_status()
-        now = int(time.time())
-        if not st:
+        if not cli.probe_online():
             _set_live(online=False, current_title="", last_probe_at=now)
-            return {"online": False, "current_title": ""}
+            return {"online": False, "current_title": "", "configured": True}
         current_title = ""
-        try:
-            act = cli.get_activity()
-            current_title = str(act.get("current_title") or "")
-        except EngineError:
-            pass
+        if cli.capabilities().get("activity"):
+            try:
+                act = cli.get_activity()
+                current_title = str(act.get("current_title") or "")
+            except ProviderError:
+                pass
         _set_live(online=True, current_title=current_title, last_probe_at=now)
-        return {"online": True, "current_title": current_title}
+        return {"online": True, "current_title": current_title, "configured": True}
     finally:
-        if own_client:
+        if own_provider:
             cli.close()
 
 
-def _sync_profile(cli: PS5Client, now: int) -> tuple[int | None, str]:
-    info = cli.get_profile_info()
-    uid = info.get("uid")
-    username = str(info.get("username") or "Player")
-    uid_hex = f"{int(uid):08x}" if uid is not None else ""
-    avatar_rel = ""
+def _sync_profiles(cli: ConsoleProvider, now: int) -> tuple[int | None, str]:
+    profiles = cli.get_profiles()
+    if not profiles:
+        return None, ""
 
-    if uid is not None:
-        avatar_bytes = cli.get_avatar_bytes(int(uid))
+    with db_session() as conn:
+        existing_users = {
+            int(r["uid"]): dict(r) for r in conn.execute("SELECT * FROM profile").fetchall()
+        }
+
+    for p in profiles:
+        uid = int(p["uid"])
+        uid_hex = str(p["uid_hex"]).lower()
+        username = str(p["username"] or f"User ({uid_hex})")
+        # Preserve manually renamed username when FTP falls back to generic "User (hex)"
+        ex = existing_users.get(uid)
+        if ex and ex.get("username") and not str(ex["username"]).startswith("User ("):
+            if username.startswith("User ("):
+                username = str(ex["username"])
+
+        avatar_rel = ""
+        avatar_bytes = cli.get_avatar_bytes(uid)
         avatar_file = PROFILE_ASSETS_DIR / f"{uid_hex}.png"
         if avatar_bytes:
             PROFILE_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,13 +166,33 @@ def _sync_profile(cli: PS5Client, now: int) -> tuple[int | None, str]:
                     avatar_path = CASE WHEN excluded.avatar_path != '' THEN excluded.avatar_path ELSE profile.avatar_path END,
                     updated_at = excluded.updated_at
                 """,
-                (int(uid), uid_hex, username, avatar_rel, now),
+                (uid, uid_hex, username, avatar_rel, now),
             )
-    return (int(uid) if uid is not None else None), uid_hex
+
+    active_uid_str = get_settings().get("active_uid", "").strip()
+    if active_uid_str.isdigit():
+        target = int(active_uid_str)
+        for p in profiles:
+            if int(p["uid"]) == target:
+                return target, str(p["uid_hex"]).lower()
+
+    # Prefer a profile that actually has trophy data on console
+    chosen = profiles[0]
+    for p in profiles:
+        try:
+            entries = cli.list_dir(f"/user/home/{p['uid_hex']}/trophy2/nobackup/data")
+            if entries:
+                chosen = p
+                break
+        except ProviderError:
+            continue
+
+    set_setting("active_uid", str(chosen["uid"]))
+    return int(chosen["uid"]), str(chosen["uid_hex"]).lower()
 
 
 def _sync_games_and_assets(
-    cli: PS5Client,
+    cli: ConsoleProvider,
     uid: int | None,
     now: int,
     summary: dict,
@@ -162,7 +204,7 @@ def _sync_games_and_assets(
         if tid.startswith(("PPSA", "CUSA")):
             installed_map[tid] = str(row.get("title_name") or "").strip()
 
-    act_data = cli.get_activity()
+    act_data = cli.get_activity() if cli.capabilities().get("activity") else {"titles": [], "current_title": ""}
     current_title = str(act_data.get("current_title") or "")
     _set_live(current_title=current_title)
     activity_map: dict[str, dict] = {}
@@ -189,7 +231,7 @@ def _sync_games_and_assets(
                 f"{wal_e.get('mtime', 0) if wal_e else 0}:{wal_e.get('size', 0) if wal_e else 0}:"
                 f"{shm_e.get('mtime', 0) if shm_e else 0}"
             )
-    except EngineError:
+    except ProviderError:
         mms_entries = {}
 
     prev_sig = get_settings().get("appdb_sig", "")
@@ -212,8 +254,10 @@ def _sync_games_and_assets(
                         unsafe_read=True,
                         timeout_sec=15.0,
                     )
-                except EngineError:
+                except ProviderError:
                     pass
+            if not verify_sqlite_integrity(local_appdb):
+                raise RuntimeError("app.db integrity check failed")
             appdb_map = parse_appdb(local_appdb, uid=uid)
             summary["appdb_pulled"] = True
             if appdb_sig:
@@ -224,8 +268,8 @@ def _sync_games_and_assets(
             shutil.rmtree(tmp_db_dir, ignore_errors=True)
 
     all_tids = sorted(set(installed_map) | set(activity_map) | set(appdb_map))
-
     npbind_by_title: dict[str, str] = {}
+
     for tid in all_tids:
         ex = existing_rows.get(tid) or {}
         is_inst = 1 if tid in installed_map else 0
@@ -242,7 +286,7 @@ def _sync_games_and_assets(
         name = ""
         content_version = str(ex.get("content_version") or "")
         if is_inst and tid.startswith("PPSA") and (not content_version or not ex.get("name")):
-            raw_param = cli.read_preview(f"/user/appmeta/{tid}/param.json", max_bytes=262144)
+            raw_param = cli.read_bytes(f"/user/appmeta/{tid}/param.json", max_bytes=262144)
             if raw_param:
                 try:
                     pj = json.loads(raw_param.decode("utf-8"))
@@ -291,7 +335,7 @@ def _sync_games_and_assets(
                     if convert_hero_image(tmp_hero.read_bytes(), game_dir / "hero.jpg"):
                         hero_rel = f"games/{tid}/hero.jpg"
                         break
-                except EngineError:
+                except ProviderError:
                     continue
                 finally:
                     tmp_hero.unlink(missing_ok=True)
@@ -317,7 +361,7 @@ def _sync_games_and_assets(
                     if parsed:
                         trophy_set_id = parsed
                         break
-                except EngineError:
+                except ProviderError:
                     continue
                 finally:
                     tmp_np.unlink(missing_ok=True)
@@ -387,7 +431,6 @@ def _sync_games_and_assets(
             )
         summary["games_synced"] += 1
 
-    # Mark previously installed games no longer in installed_map as uninstalled (keep history!)
     with db_session(write=True) as conn:
         if installed_map:
             placeholders = ",".join("?" for _ in installed_map)
@@ -402,7 +445,7 @@ def _sync_games_and_assets(
 
 
 def _sync_trophies(
-    cli: PS5Client,
+    cli: ConsoleProvider,
     uid_hex: str,
     npbind_by_title: dict[str, str],
     preferred_lang: str,
@@ -414,7 +457,7 @@ def _sync_trophies(
     data_root = f"/user/home/{uid_hex}/trophy2/nobackup/data"
     try:
         np_dirs = cli.list_dir(data_root)
-    except EngineError as exc:
+    except ProviderError as exc:
         summary["warnings"].append(f"trophy dir list: {exc}")
         return
 
@@ -438,7 +481,7 @@ def _sync_trophies(
         try:
             conf_entries = {e["name"]: e for e in cli.list_dir(conf_dir)}
             user_entries = {e["name"]: e for e in cli.list_dir(user_dir)}
-        except EngineError as exc:
+        except ProviderError as exc:
             summary["warnings"].append(f"trophy {np_id} stat: {exc}")
             continue
 
@@ -466,7 +509,6 @@ def _sync_trophies(
         )
 
         if not ucp_changed and not dat_changed:
-            # Ensure title_id link is updated if newly resolved
             linked_tid = title_for_set.get(np_id) or str(ex_set.get("title_id") or "")
             if not linked_tid:
                 candidates = [str(ex_set.get("name") or "")]
@@ -536,7 +578,7 @@ def _sync_trophies(
                 tmp_ucp.unlink(missing_ok=True)
 
         if dat_changed or ucp_changed:
-            raw_dat = cli.read_preview(f"{user_dir}/TRPTITLE.DAT", max_bytes=4 * 1024 * 1024)
+            raw_dat = cli.read_bytes(f"{user_dir}/TRPTITLE.DAT", max_bytes=4 * 1024 * 1024)
             if not raw_dat:
                 tmp_dat = DATA_DIR / "tmp_sync" / f"{np_id}_{uuid.uuid4().hex[:6]}.dat"
                 try:
@@ -562,9 +604,7 @@ def _sync_trophies(
                         "SELECT grade, earned, earned_at FROM trophies WHERE np_comm_id = ?", (np_id,)
                     ).fetchall()
                 ]
-                counts = {
-                    g: {"earned": 0, "total": 0} for g in ("platinum", "gold", "silver", "bronze")
-                }
+                counts = {g: {"earned": 0, "total": 0} for g in ("platinum", "gold", "silver", "bronze")}
                 total_c = len(t_rows)
                 earned_c = 0
                 last_earned = 0
@@ -654,7 +694,10 @@ def _sync_trophies(
         summary["trophies_synced"] += 1
 
 
-def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
+def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
+    auto_archive_videos = get_int_setting("auto_archive_videos", 1) == 1
+    screenshot_max_width = get_int_setting("screenshot_max_width", 0)
+
     remote_items: dict[str, dict] = {}
     for kind, items in (
         ("screenshot", cli.list_screenshots()),
@@ -678,7 +721,6 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
         existing_by_path = {
             r["ps5_path"]: dict(r) for r in conn.execute("SELECT * FROM media").fetchall()
         }
-        # Mark items absent from PS5 as ps5_exists = 0 (never drop archived rows!)
         for path, row in existing_by_path.items():
             if path not in remote_items and int(row["ps5_exists"]) == 1:
                 conn.execute(
@@ -713,7 +755,6 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
                     (item["ps5_size"], item["title_id"] or ex["title_id"], now, ex["id"]),
                 )
 
-        # Normalize stored video extensions (.webm vs .mp4) for previously archived rows
         for r in conn.execute(
             "SELECT id, filename, local_path FROM media WHERE kind = 'video' AND local_path IS NOT NULL AND local_path != ''"
         ).fetchall():
@@ -760,7 +801,9 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
             tmp_raw = DATA_DIR / "tmp_sync" / f"{mid}{Path(row['filename']).suffix or '.jxr'}"
             try:
                 cli.download_file(row["ps5_path"], tmp_raw, unsafe_read=False, timeout_sec=120.0)
-                w, h, sz = convert_screenshot(tmp_raw, full_abs, thumb_abs)
+                w, h, sz = convert_screenshot(
+                    tmp_raw, full_abs, thumb_abs, max_width=screenshot_max_width
+                )
                 with db_session(write=True) as conn:
                     conn.execute(
                         """
@@ -777,13 +820,13 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
             finally:
                 tmp_raw.unlink(missing_ok=True)
         else:
-            # Video: preserve exact extension (.webm vs .mp4); skip re-download if LRU-evicted
+            if not auto_archive_videos:
+                continue
             ext = Path(row["filename"]).suffix.lower()
             if ext not in (".mp4", ".webm", ".mkv", ".mov"):
                 ext = ".mp4"
             vid_rel = f"media/videos/{mid}{ext}"
             vid_abs = DATA_DIR / vid_rel
-            # Migrate old .mp4 path if original file was .webm
             old_rel = row.get("local_path") or ""
             if old_rel and old_rel != vid_rel and (DATA_DIR / old_rel).is_file() and not vid_abs.exists():
                 (DATA_DIR / old_rel).rename(vid_abs)
@@ -813,7 +856,6 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
             except Exception as exc:
                 summary["warnings"].append(f"video {row['filename']}: {exc}")
 
-    # Also ensure any media-only title_ids (e.g. captured before helper ran) exist or get resolved names
     with db_session() as conn:
         media_tids = {
             r["title_id"]
@@ -845,12 +887,16 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
 
 
 def run_sync(trigger: str = "auto") -> dict:
-    """Run an incremental sync cycle if PS5 is online and no sync is already running."""
+    """Run an incremental sync cycle if PS5 is configured, online, and no sync is running."""
+    cfg = get_connection_config()
+    if not cfg["configured"]:
+        return {"started": False, "reason": "not_configured"}
+
     if not _sync_lock.acquire(blocking=False):
         return {"started": False, "reason": "sync_already_running"}
 
     _set_live(syncing=True)
-    cli = PS5Client()
+    cli = create_provider()
     run_id = None
     summary = {
         "games_synced": 0,
@@ -862,9 +908,8 @@ def run_sync(trigger: str = "auto") -> dict:
         "warnings": [],
     }
     try:
-        st = cli.probe_status()
         now = int(time.time())
-        if not st:
+        if not cli.probe_online():
             _set_live(online=False, current_title="", last_probe_at=now)
             return {"started": False, "reason": "console_offline"}
 
@@ -873,7 +918,7 @@ def run_sync(trigger: str = "auto") -> dict:
         settings = get_settings()
         preferred_lang = settings.get("preferred_lang", "zh-Hans")
 
-        uid, uid_hex = _sync_profile(cli, now)
+        uid, uid_hex = _sync_profiles(cli, now)
         npbind_by_title = _sync_games_and_assets(cli, uid, now, summary)
         _sync_media(cli, now, summary)
         _sync_trophies(cli, uid_hex, npbind_by_title, preferred_lang, now, summary)
@@ -897,7 +942,7 @@ def run_sync(trigger: str = "auto") -> dict:
 
 
 def fetch_video_on_demand(media_row: dict) -> Path:
-    """Re-download an evicted video from PS5 on demand when streaming is requested."""
+    """Re-download an evicted/lite-mode video from PS5 on demand when streaming is requested."""
     ps5_path = media_row["ps5_path"]
     mid = media_row["id"]
     ext = Path(media_row["filename"]).suffix.lower()
@@ -908,10 +953,10 @@ def fetch_video_on_demand(media_row: dict) -> Path:
     thumb_rel = f"media/thumbs/{mid}.jpg"
     thumb_abs = DATA_DIR / thumb_rel
 
-    cli = PS5Client()
+    cli = create_provider()
     try:
-        if not cli.probe_status():
-            raise EngineError("PS5 当前离线，该录像已从 NAS 缓存淘汰，待主机开机后可重新查看")
+        if not cli.probe_online():
+            raise ProviderError("PS5 当前离线，该录像尚未缓存在本地，待主机开机后可在线播放")
         cli.download_file(ps5_path, vid_abs, unsafe_read=False, timeout_sec=300.0)
         w, h, dur = process_video(vid_abs, thumb_abs)
         sz = vid_abs.stat().st_size
@@ -926,6 +971,7 @@ def fetch_video_on_demand(media_row: dict) -> Path:
                 """,
                 (vid_rel, thumb_rel, sz, w, h, dur, now, now, mid),
             )
+        enforce_video_cache_limit()
         return vid_abs
     finally:
         cli.close()
@@ -937,7 +983,8 @@ def background_loop(stop_event: threading.Event) -> None:
         repair_archived_videos()
     except Exception:
         pass
-    run_sync(trigger="startup")
+    if get_connection_config()["configured"]:
+        run_sync(trigger="startup")
     last_full_sync = time.time()
     live = get_live_state()
     prev_online = bool(live["online"])

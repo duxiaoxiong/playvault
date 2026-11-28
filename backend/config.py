@@ -6,11 +6,34 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 
 PORT = int(os.environ.get("PORT", "19120"))
-ENGINE_URL = os.environ.get("ENGINE", "http://127.0.0.1:19113").rstrip("/")
-CONSOLE_ADDR = os.environ.get("CONSOLE", "192.168.50.2")
+ENGINE_URL = os.environ.get("ENGINE", "").rstrip("/")
+CONSOLE_ADDR = os.environ.get("CONSOLE", "").strip()
+PROVIDER = os.environ.get("PROVIDER", "").strip().lower()
+FTP_PORT = int(os.environ.get("FTP_PORT", "2121"))
+FTP_USER = os.environ.get("FTP_USER", "anonymous")
+FTP_PASS = os.environ.get("FTP_PASS", "")
+ADMIN_PIN = os.environ.get("ADMIN_PIN", "").strip()
+
+STORAGE_PROFILES = {
+    "lite": {
+        "screenshot_max_width": 1920,
+        "auto_archive_videos": False,
+        "video_cache_limit_mb": 2048,
+    },
+    "balanced": {
+        "screenshot_max_width": 0,
+        "auto_archive_videos": True,
+        "video_cache_limit_mb": 10240,
+    },
+    "archive": {
+        "screenshot_max_width": 0,
+        "auto_archive_videos": True,
+        "video_cache_limit_mb": 0,
+    },
+}
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 ENGINE_DATA_DIR = Path(os.environ.get("ENGINE_DATA", "/engine-data"))

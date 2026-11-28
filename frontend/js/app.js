@@ -1,9 +1,11 @@
-/** PlayVault SPA router, status header, and module orchestrator. */
+/** PlayVault SPA router, status header, i18n chrome, multi-user switcher, and onboarding. */
 
 import { api } from "./api.js";
+import { openConnectionModal } from "./components/connection_modal.js";
 import { openStorageDrawer } from "./components/storage_drawer.js";
 import { brandLogoSvg, navIconSvg, uiIcons } from "./icons.js";
-import { formatRelativeTime, showToast } from "./utils.js";
+import { getResolvedLang, onLangChange, t } from "./i18n.js";
+import { esc, formatRelativeTime, showToast } from "./utils.js";
 import { createGamesView } from "./views/games.js";
 import { createMediaView } from "./views/media.js";
 import { createTrophiesView } from "./views/trophies.js";
@@ -46,11 +48,41 @@ document.querySelectorAll(".dock-icon").forEach((el) => {
 let currentTab = "games";
 let latestStatus = null;
 let wasSyncing = false;
+let onboardingShown = false;
+
+function applyChromeI18n() {
+  document.documentElement.lang = getResolvedLang() === "zh" ? "zh-CN" : "en";
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  const syncBtn = document.getElementById("btn-sync");
+  if (syncBtn) {
+    syncBtn.title = t("nav.sync_title");
+    syncBtn.setAttribute("aria-label", t("nav.sync_title"));
+  }
+  const storageBtn = document.getElementById("btn-storage");
+  if (storageBtn) {
+    storageBtn.title = t("nav.storage_title");
+    storageBtn.setAttribute("aria-label", t("nav.storage_title"));
+  }
+  const profBtn = document.getElementById("profile-pill");
+  if (profBtn) profBtn.title = t("nav.profile_title");
+  if (latestStatus) updateTopbarStatus(latestStatus);
+}
+
+const openConn = () =>
+  openConnectionModal({
+    onSaved: async () => {
+      await pollStatus();
+      await refreshActiveView();
+    },
+  });
 
 const gamesView = createGamesView({
   setHeroBackdrop,
   navigateToTrophySet: (setId) => switchTab("trophies", { setId }),
   navigateToMedia: (titleId) => switchTab("media", { titleId }),
+  onOpenConnection: openConn,
 });
 const trophiesView = createTrophiesView({ setHeroBackdrop });
 const mediaView = createMediaView({ setHeroBackdrop });
@@ -70,7 +102,7 @@ async function switchTab(tab, opts = {}) {
     else if (tab === "trophies") await trophiesView.mount(mainEl, opts);
     else await mediaView.mount(mainEl, opts);
   } catch (err) {
-    mainEl.innerHTML = `<div class="empty-state">加载失败：${err.message}</div>`;
+    mainEl.innerHTML = `<div class="empty-state">${esc(t("toast.load_fail", { msg: err.message }))}</div>`;
   }
 }
 
@@ -78,15 +110,20 @@ function updateTopbarStatus(st) {
   latestStatus = st;
   const pill = document.getElementById("console-status-pill");
   const txt = pill.querySelector(".status-text");
+  const isConfigured = st.configured !== false;
   pill.classList.toggle("online", Boolean(st.online));
   pill.classList.toggle("playing", Boolean(st.online && st.current_title));
 
-  if (st.online && st.current_game_name) {
-    txt.textContent = `游玩中 · ${st.current_game_name}`;
+  if (!isConfigured) {
+    txt.textContent = t("status.unconfigured");
+  } else if (st.online && st.current_game_name) {
+    txt.textContent = t("status.playing", { game: st.current_game_name });
   } else if (st.online) {
-    txt.textContent = "PS5 在线";
+    txt.textContent = t("status.online");
   } else {
-    txt.textContent = st.last_sync_at ? `离线 · 同步于 ${formatRelativeTime(st.last_sync_at)}` : "PS5 离线";
+    txt.textContent = st.last_sync_at
+      ? t("status.offline_synced", { time: formatRelativeTime(st.last_sync_at) })
+      : t("status.offline");
   }
 
   const syncBtn = document.getElementById("btn-sync");
@@ -96,7 +133,7 @@ function updateTopbarStatus(st) {
   document.getElementById("profile-name").textContent = p.username || "Player";
   const avEl = document.getElementById("profile-avatar");
   if (p.avatar_url) {
-    avEl.innerHTML = `<img src="${p.avatar_url}" alt="${p.username}" />`;
+    avEl.innerHTML = `<img src="${esc(p.avatar_url)}" alt="${esc(p.username)}" />`;
   } else {
     avEl.textContent = (p.username || "P").slice(0, 1).toUpperCase();
   }
@@ -106,7 +143,12 @@ function updateTopbarStatus(st) {
   lvEl.textContent = `Lv.${lv.level}`;
   lvEl.className = `level-badge tier-${lv.tier}`;
 
-  gamesView.setOnline(Boolean(st.online));
+  gamesView.setStatusData(st);
+
+  if (!isConfigured && !onboardingShown) {
+    onboardingShown = true;
+    openConn();
+  }
 
   if (wasSyncing && !st.syncing) {
     refreshActiveView();
@@ -133,6 +175,94 @@ async function pollStatus() {
   }
 }
 
+function closeProfilePopover() {
+  const root = document.getElementById("profile-popover-root");
+  if (root) root.innerHTML = "";
+}
+
+function openProfilePopover() {
+  const root = document.getElementById("profile-popover-root");
+  const profiles = latestStatus?.profiles || [];
+  if (!root || profiles.length <= 1) {
+    switchTab("trophies");
+    return;
+  }
+  if (root.innerHTML) {
+    closeProfilePopover();
+    return;
+  }
+  const activeUid = latestStatus?.profile?.uid;
+  root.innerHTML = `
+    <div class="profile-popover" role="menu">
+      <div class="profile-popover-title">${esc(t("profile.menu_title"))}</div>
+      <div class="profile-popover-list">
+        ${profiles
+          .map(
+            (pr) => `
+            <div class="profile-popover-item ${pr.uid === activeUid ? "active" : ""}">
+              <button type="button" class="profile-switch-btn" data-select-uid="${pr.uid}">
+                <span class="profile-mini-av">${
+                  pr.avatar_url
+                    ? `<img src="${esc(pr.avatar_url)}" alt="" />`
+                    : esc((pr.username || "P").slice(0, 1).toUpperCase())
+                }</span>
+                <span class="profile-switch-name">${esc(pr.username || "Player")}</span>
+              </button>
+              <button type="button" class="btn-glass btn-xs" data-rename-uid="${pr.uid}" data-cur-name="${esc(pr.username || "")}">
+                ${esc(t("profile.rename"))}
+              </button>
+            </div>`
+          )
+          .join("")}
+      </div>
+      <button type="button" class="btn-glass" id="popover-go-trophies" style="width:100%;justify-content:center;padding:7px 10px;font-size:12px">
+        ${esc(t("profile.go_trophies"))}
+      </button>
+    </div>
+  `;
+
+  root.querySelectorAll("[data-select-uid]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uid = Number(btn.dataset.selectUid);
+      closeProfilePopover();
+      try {
+        await api.selectProfile(uid);
+        const picked = profiles.find((x) => x.uid === uid);
+        showToast(t("toast.profile_switched", { name: picked?.username || uid }));
+        await pollStatus();
+        await refreshActiveView();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+
+  root.querySelectorAll("[data-rename-uid]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uid = Number(btn.dataset.renameUid);
+      const next = window.prompt(t("profile.rename_prompt"), btn.dataset.curName || "");
+      if (!next || !next.trim()) return;
+      closeProfilePopover();
+      try {
+        await api.renameProfile(uid, next.trim());
+        showToast(t("toast.profile_renamed"));
+        await pollStatus();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+
+  root.querySelector("#popover-go-trophies")?.addEventListener("click", () => {
+    closeProfilePopover();
+    switchTab("trophies");
+  });
+}
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".profile-anchor")) closeProfilePopover();
+});
+
 document.querySelectorAll("[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
@@ -142,12 +272,24 @@ document.getElementById("brand-link").addEventListener("click", (e) => {
   switchTab("games");
 });
 
-document.getElementById("profile-pill").addEventListener("click", () => switchTab("trophies"));
+document.getElementById("console-status-pill").addEventListener("click", () => {
+  if (latestStatus && latestStatus.configured === false) openConn();
+  else openStorageDrawer({ onChanged: async () => { await pollStatus(); await refreshActiveView(); } });
+});
+
+document.getElementById("profile-pill").addEventListener("click", (e) => {
+  e.stopPropagation();
+  openProfilePopover();
+});
 
 document.getElementById("btn-sync").addEventListener("click", async () => {
+  if (latestStatus && latestStatus.configured === false) {
+    openConn();
+    return;
+  }
   try {
     const res = await api.triggerSync();
-    showToast(res.started ? "正在从 PS5 增量同步…" : "同步已在运行中");
+    showToast(res.started ? t("toast.sync_started") : t("toast.sync_running"));
     pollStatus();
   } catch (err) {
     showToast(err.message);
@@ -165,10 +307,18 @@ document.getElementById("btn-storage").addEventListener("click", () => {
 
 document.addEventListener("keydown", (e) => {
   if (document.getElementById("lightbox-root").innerHTML) return;
+  if (document.getElementById("modal-root").innerHTML) return;
+  if (document.getElementById("pin-modal-root").innerHTML) return;
   if (currentTab === "games") gamesView.onKeyDown(e);
 });
 
+onLangChange(() => {
+  applyChromeI18n();
+  refreshActiveView();
+});
+
 (async function init() {
+  applyChromeI18n();
   const hash = (window.location.hash || "").replace("#", "");
   const initialTab = ["games", "trophies", "media"].includes(hash) ? hash : "games";
   await pollStatus();

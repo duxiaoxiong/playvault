@@ -8,15 +8,17 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager
+from hmac import compare_digest
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .config import (
+    ADMIN_PIN,
     APP_NAME,
     APP_VERSION,
     ASSETS_DIR,
@@ -24,34 +26,74 @@ from .config import (
     DB_PATH,
     FRONTEND_DIR,
     SCREENSHOTS_DIR,
+    STORAGE_PROFILES,
     THUMBS_DIR,
     VIDEOS_DIR,
     ensure_directories,
 )
-from .db import db_session, get_int_setting, get_settings, init_db, set_setting
+from .db import db_session, get_settings, init_db, set_setting
 from .media import enforce_video_cache_limit
 from .parsers.trophy_level import compute_trophy_level
-from .ps5_client import EngineError, PS5Client
-from .sync import background_loop, fetch_video_on_demand, get_live_state, run_sync
+from .providers import ProviderError, create_provider, get_connection_config
+from .sync import (
+    background_loop,
+    fetch_video_on_demand,
+    get_live_state,
+    probe_console,
+    run_sync,
+)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _GRADE_ORDER = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3, "unknown": 4}
+
+
+class PinVerifyReq(BaseModel):
+    pin: str
 
 
 class FavoriteReq(BaseModel):
     favorited: bool
 
 
+class ConnectionReq(BaseModel):
+    provider: Literal["ftp", "ps5upload"] = "ftp"
+    console_addr: str = ""
+    ftp_port: int = 2121
+    ftp_user: str = "anonymous"
+    ftp_pass: str | None = None
+    engine_url: str = ""
+
+
+class ProfileSelectReq(BaseModel):
+    uid: int
+
+
+class ProfileRenameReq(BaseModel):
+    uid: int
+    username: str
+
+
 class SettingsReq(BaseModel):
+    storage_profile: Literal["lite", "balanced", "archive"] | None = None
     video_cache_limit_mb: int | None = None
     sync_interval_sec: int | None = None
     preferred_lang: str | None = None
+    ui_lang: Literal["auto", "zh", "en"] | None = None
 
 
 class CleanupReq(BaseModel):
     confirm: bool = False
     kind: Literal["all", "screenshot", "video"] = "all"
     older_than_days: int = 0
+
+
+def require_admin(request: Request) -> None:
+    """Enforce optional ADMIN_PIN header check on mutating/control endpoints."""
+    if not ADMIN_PIN:
+        return
+    pin = (request.headers.get("X-Admin-Pin") or "").strip()
+    if not compare_digest(pin, ADMIN_PIN):
+        raise HTTPException(401, "需要管理员口令")
 
 
 def _dir_size(path: Path) -> int:
@@ -148,19 +190,103 @@ def health() -> dict:
     return {"ok": True, "app": APP_NAME, "version": APP_VERSION}
 
 
+@app.post("/api/auth/verify")
+def verify_pin(body: PinVerifyReq) -> dict:
+    if not ADMIN_PIN:
+        return {"ok": True, "auth_required": False}
+    if not compare_digest(body.pin.strip(), ADMIN_PIN):
+        raise HTTPException(401, "口令错误")
+    return {"ok": True, "auth_required": True}
+
+
+@app.get("/api/connection")
+def get_connection() -> dict:
+    cfg = get_connection_config()
+    cli = create_provider()
+    try:
+        caps = cli.capabilities()
+    finally:
+        cli.close()
+    return {
+        "configured": cfg["configured"],
+        "provider": cfg["provider"],
+        "console_addr": cfg["console_addr"],
+        "ftp_port": cfg["ftp_port"],
+        "ftp_user": cfg["ftp_user"],
+        "has_ftp_pass": bool(cfg["ftp_pass"]),
+        "engine_url": cfg["engine_url"],
+        "capabilities": caps,
+    }
+
+
+@app.put("/api/connection")
+def update_connection(body: ConnectionReq, request: Request) -> dict:
+    require_admin(request)
+    addr = body.console_addr.strip()
+    if not addr:
+        raise HTTPException(400, "请输入 PS5 IP 地址")
+    if body.provider == "ps5upload" and not body.engine_url.strip():
+        raise HTTPException(400, "PS5Upload 模式需要填写引擎地址")
+
+    set_setting("provider", body.provider)
+    set_setting("console_addr", addr)
+    set_setting("ftp_port", max(1, min(65535, int(body.ftp_port or 2121))))
+    set_setting("ftp_user", body.ftp_user.strip() or "anonymous")
+    if body.ftp_pass is not None:
+        set_setting("ftp_pass", body.ftp_pass)
+    if body.engine_url.strip() or body.provider == "ftp":
+        set_setting("engine_url", body.engine_url.strip().rstrip("/"))
+
+    threading.Thread(target=lambda: (probe_console(), run_sync(trigger="manual")), daemon=True).start()
+    return get_connection()
+
+
+@app.post("/api/connection/test")
+def test_connection(body: ConnectionReq, request: Request) -> dict:
+    if get_connection_config()["configured"]:
+        require_admin(request)
+    override = {
+        "provider": body.provider,
+        "console_addr": body.console_addr.strip(),
+        "ftp_port": body.ftp_port,
+        "ftp_user": body.ftp_user.strip() or "anonymous",
+        "ftp_pass": body.ftp_pass if body.ftp_pass is not None else None,
+        "engine_url": body.engine_url.strip().rstrip("/"),
+    }
+    cli = create_provider(override)
+    try:
+        return cli.test_connection()
+    finally:
+        cli.close()
+
+
 @app.get("/api/status")
 def status() -> dict:
     live = get_live_state()
+    cfg = get_connection_config()
+    settings = get_settings()
+    cli = create_provider()
+    try:
+        caps = cli.capabilities()
+    finally:
+        cli.close()
+
     with db_session() as conn:
-        prof_row = conn.execute("SELECT * FROM profile ORDER BY updated_at DESC LIMIT 1").fetchone()
+        prof_rows = [dict(r) for r in conn.execute("SELECT * FROM profile ORDER BY updated_at DESC").fetchall()]
         last_run = conn.execute(
             "SELECT id, started_at, finished_at, trigger, status, summary_json, error FROM sync_runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
         game_rows = conn.execute("SELECT title_id, name, playtime_seconds, is_installed FROM games WHERE is_game = 1").fetchall()
         sets = conn.execute("SELECT * FROM trophy_sets").fetchall()
-        media_counts = conn.execute(
-            "SELECT kind, COUNT(*) AS c FROM media GROUP BY kind"
-        ).fetchall()
+        media_counts = conn.execute("SELECT kind, COUNT(*) AS c FROM media GROUP BY kind").fetchall()
+
+    active_uid_str = settings.get("active_uid", "").strip()
+    active_prof = None
+    if active_uid_str.isdigit():
+        uid_int = int(active_uid_str)
+        active_prof = next((p for p in prof_rows if int(p["uid"]) == uid_int), None)
+    if active_prof is None and prof_rows:
+        active_prof = prof_rows[0]
 
     names = {r["title_id"]: r["name"] for r in game_rows}
     total_playtime = sum(int(r["playtime_seconds"] or 0) for r in game_rows)
@@ -179,9 +305,12 @@ def status() -> dict:
         grades["bronze"], grades["silver"], grades["gold"], grades["platinum"]
     )
     media_map = {r["kind"]: int(r["c"]) for r in media_counts}
-
     cur_tid = live["current_title"]
+
     return {
+        "configured": cfg["configured"],
+        "auth_required": bool(ADMIN_PIN),
+        "capabilities": caps,
         "online": live["online"],
         "syncing": live["syncing"],
         "current_title": cur_tid,
@@ -192,14 +321,23 @@ def status() -> dict:
         "last_error": live["last_error"],
         "profile": (
             {
-                "uid": prof_row["uid"],
-                "uid_hex": prof_row["uid_hex"],
-                "username": prof_row["username"],
-                "avatar_url": _asset_url(prof_row["avatar_path"]),
+                "uid": active_prof["uid"],
+                "uid_hex": active_prof["uid_hex"],
+                "username": active_prof["username"],
+                "avatar_url": _asset_url(active_prof["avatar_path"]),
             }
-            if prof_row
+            if active_prof
             else {"uid": None, "uid_hex": "", "username": "Player", "avatar_url": ""}
         ),
+        "profiles": [
+            {
+                "uid": p["uid"],
+                "uid_hex": p["uid_hex"],
+                "username": p["username"],
+                "avatar_url": _asset_url(p["avatar_path"]),
+            }
+            for p in prof_rows
+        ],
         "trophy_level": level_info,
         "totals": {
             "games": len(game_rows),
@@ -212,13 +350,40 @@ def status() -> dict:
     }
 
 
+@app.post("/api/profile/select")
+def select_profile(body: ProfileSelectReq, request: Request) -> dict:
+    require_admin(request)
+    with db_session() as conn:
+        row = conn.execute("SELECT uid FROM profile WHERE uid = ?", (body.uid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "用户不存在")
+    set_setting("active_uid", str(body.uid))
+    threading.Thread(target=run_sync, kwargs={"trigger": "manual"}, daemon=True).start()
+    return {"ok": True, "uid": body.uid}
+
+
+@app.post("/api/profile/rename")
+def rename_profile(body: ProfileRenameReq, request: Request) -> dict:
+    require_admin(request)
+    name = body.username.strip()
+    if not name:
+        raise HTTPException(400, "用户名不能为空")
+    with db_session(write=True) as conn:
+        res = conn.execute("UPDATE profile SET username = ? WHERE uid = ?", (name[:48], body.uid))
+        if res.rowcount == 0:
+            raise HTTPException(404, "用户不存在")
+    return {"ok": True, "uid": body.uid, "username": name[:48]}
+
+
 @app.post("/api/sync")
-def trigger_sync() -> dict:
+def trigger_sync(request: Request) -> dict:
+    require_admin(request)
+    if not get_connection_config()["configured"]:
+        raise HTTPException(400, "请先配置 PS5 主机连接")
     live = get_live_state()
     if live["syncing"]:
         return {"started": False, "reason": "sync_already_running"}
-    t = threading.Thread(target=run_sync, kwargs={"trigger": "manual"}, daemon=True)
-    t.start()
+    threading.Thread(target=run_sync, kwargs={"trigger": "manual"}, daemon=True).start()
     return {"started": True}
 
 
@@ -300,7 +465,8 @@ def get_game(title_id: str) -> dict:
 
 
 @app.post("/api/games/{title_id}/launch")
-def launch_game(title_id: str) -> dict:
+def launch_game(title_id: str, request: Request) -> dict:
+    require_admin(request)
     with db_session() as conn:
         row = conn.execute("SELECT title_id, name, is_installed FROM games WHERE title_id = ?", (title_id,)).fetchone()
     if not row:
@@ -308,13 +474,15 @@ def launch_game(title_id: str) -> dict:
     if not row["is_installed"]:
         raise HTTPException(400, "该游戏未安装在主机上，无法启动")
 
-    cli = PS5Client()
+    cli = create_provider()
     try:
-        if not cli.probe_status():
+        if not cli.capabilities().get("launch"):
+            raise HTTPException(400, "当前为纯 FTP 模式，不支持远程启动游戏")
+        if not cli.probe_online():
             raise HTTPException(503, "PS5 当前离线或未加载 helper")
         res = cli.launch_app(title_id)
         return {"ok": True, "title_id": title_id, "result": res}
-    except EngineError as exc:
+    except ProviderError as exc:
         raise HTTPException(502, str(exc)) from exc
     finally:
         cli.close()
@@ -522,7 +690,8 @@ def list_media(
 
 
 @app.post("/api/media/{media_id}/favorite")
-def set_favorite(media_id: str, body: FavoriteReq) -> dict:
+def set_favorite(media_id: str, body: FavoriteReq, request: Request) -> dict:
+    require_admin(request)
     with db_session(write=True) as conn:
         row = conn.execute("SELECT id FROM media WHERE id = ?", (media_id,)).fetchone()
         if not row:
@@ -535,7 +704,12 @@ def set_favorite(media_id: str, body: FavoriteReq) -> dict:
 
 
 @app.delete("/api/media/{media_id}")
-def delete_media(media_id: str, scope: Literal["nas", "ps5", "both"] = Query("nas")) -> dict:
+def delete_media(
+    media_id: str,
+    request: Request,
+    scope: Literal["nas", "ps5", "both"] = Query("nas"),
+) -> dict:
+    require_admin(request)
     with db_session() as conn:
         row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
@@ -543,12 +717,12 @@ def delete_media(media_id: str, scope: Literal["nas", "ps5", "both"] = Query("na
     item = dict(row)
 
     if scope in ("ps5", "both") and item["ps5_exists"]:
-        cli = PS5Client()
+        cli = create_provider()
         try:
-            if not cli.probe_status():
+            if not cli.probe_online():
                 raise HTTPException(503, "PS5 当前离线，无法删除主机上的原文件")
             cli.delete_file(item["ps5_path"])
-        except EngineError as exc:
+        except ProviderError as exc:
             raise HTTPException(502, str(exc)) from exc
         finally:
             cli.close()
@@ -612,7 +786,7 @@ def _resolve_media_file(media_id: str) -> tuple[dict, Path]:
         try:
             fp = fetch_video_on_demand(item)
             return item, fp.resolve()
-        except EngineError as exc:
+        except ProviderError as exc:
             raise HTTPException(503, str(exc)) from exc
     raise HTTPException(404, "media file not available locally")
 
@@ -718,10 +892,29 @@ def _cleanup_candidates(conn, kind: str, older_than_days: int) -> list[dict]:
     return verified
 
 
+def _serialize_settings(settings: dict) -> dict:
+    return {
+        "storage_profile": settings.get("storage_profile", "balanced"),
+        "auto_archive_videos": settings.get("auto_archive_videos", "1") == "1",
+        "screenshot_max_width": int(settings.get("screenshot_max_width", 0)),
+        "video_cache_limit_mb": int(settings.get("video_cache_limit_mb", 10240)),
+        "sync_interval_sec": int(settings.get("sync_interval_sec", 1800)),
+        "preferred_lang": settings.get("preferred_lang", "zh-Hans"),
+        "ui_lang": settings.get("ui_lang", "auto"),
+    }
+
+
 @app.get("/api/storage")
 def get_storage() -> dict:
     live = get_live_state()
     settings = get_settings()
+    cfg = get_connection_config()
+    cli = create_provider()
+    try:
+        caps = cli.capabilities()
+    finally:
+        cli.close()
+
     screenshots_bytes = _dir_size(SCREENSHOTS_DIR)
     videos_bytes = _dir_size(VIDEOS_DIR)
     thumbs_bytes = _dir_size(THUMBS_DIR)
@@ -744,6 +937,8 @@ def get_storage() -> dict:
             r["summary"] = {}
 
     return {
+        "configured": cfg["configured"],
+        "capabilities": caps,
         "online": live["online"],
         "syncing": live["syncing"],
         "nas": {
@@ -761,21 +956,25 @@ def get_storage() -> dict:
             "count": len(candidates),
             "bytes": sum(int(c["ps5_size"] or 0) for c in candidates),
         },
-        "settings": {
-            "video_cache_limit_mb": int(settings.get("video_cache_limit_mb", 10240)),
-            "sync_interval_sec": int(settings.get("sync_interval_sec", 1800)),
-            "preferred_lang": settings.get("preferred_lang", "zh-Hans"),
-        },
+        "settings": _serialize_settings(settings),
         "sync_runs": runs,
     }
 
 
 @app.patch("/api/settings")
-def update_settings(body: SettingsReq) -> dict:
+def update_settings(body: SettingsReq, request: Request) -> dict:
+    require_admin(request)
     evict_res = None
+    if body.storage_profile is not None:
+        preset = STORAGE_PROFILES[body.storage_profile]
+        set_setting("storage_profile", body.storage_profile)
+        set_setting("screenshot_max_width", preset["screenshot_max_width"])
+        set_setting("auto_archive_videos", "1" if preset["auto_archive_videos"] else "0")
+        set_setting("video_cache_limit_mb", preset["video_cache_limit_mb"])
+        evict_res = enforce_video_cache_limit()
     if body.video_cache_limit_mb is not None:
-        if body.video_cache_limit_mb < 512:
-            raise HTTPException(400, "视频缓存上限至少为 512 MB")
+        if body.video_cache_limit_mb != 0 and body.video_cache_limit_mb < 512:
+            raise HTTPException(400, "视频缓存上限须为 0（不限）或至少 512 MB")
         set_setting("video_cache_limit_mb", body.video_cache_limit_mb)
         evict_res = enforce_video_cache_limit()
     if body.sync_interval_sec is not None:
@@ -784,7 +983,9 @@ def update_settings(body: SettingsReq) -> dict:
         set_setting("sync_interval_sec", body.sync_interval_sec)
     if body.preferred_lang is not None and body.preferred_lang.strip():
         set_setting("preferred_lang", body.preferred_lang.strip())
-    return {"ok": True, "settings": get_settings(), "eviction": evict_res}
+    if body.ui_lang is not None:
+        set_setting("ui_lang", body.ui_lang)
+    return {"ok": True, "settings": _serialize_settings(get_settings()), "eviction": evict_res}
 
 
 @app.get("/api/storage/ps5-cleanup/preview")
@@ -806,7 +1007,8 @@ def preview_ps5_cleanup(
 
 
 @app.post("/api/storage/ps5-cleanup")
-def execute_ps5_cleanup(body: CleanupReq) -> dict:
+def execute_ps5_cleanup(body: CleanupReq, request: Request) -> dict:
+    require_admin(request)
     if not body.confirm:
         raise HTTPException(400, "请先确认后再删除 PS5 上的已归档文件")
 
@@ -815,12 +1017,12 @@ def execute_ps5_cleanup(body: CleanupReq) -> dict:
     if not candidates:
         return {"deleted": 0, "freed_bytes": 0, "errors": []}
 
-    cli = PS5Client()
+    cli = create_provider()
     deleted = 0
     freed = 0
     errors = []
     try:
-        if not cli.probe_status():
+        if not cli.probe_online():
             raise HTTPException(503, "PS5 当前离线，无法清理主机空间")
         now = int(time.time())
         for item in candidates:
@@ -833,7 +1035,7 @@ def execute_ps5_cleanup(body: CleanupReq) -> dict:
                     )
                 deleted += 1
                 freed += int(item["ps5_size"] or 0)
-            except EngineError as exc:
+            except ProviderError as exc:
                 errors.append(f"{item['filename']}: {exc}")
     finally:
         cli.close()

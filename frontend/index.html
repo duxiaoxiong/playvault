@@ -6,7 +6,8 @@
   <meta name="theme-color" content="#06090f" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>PlayVault</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' rx='7' fill='%2306090f'/%3E%3Cpath d='M5 18.5 14 23l9-4.5M5 13.5 14 18l9-4.5M14 4 5 8.5 14 13l9-4.5L14 4Z' stroke='%233aa0ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -26,47 +27,52 @@
           <span class="brand-mark" id="brand-mark"></span>
           <span class="brand-name">PlayVault</span>
         </a>
-        <nav class="nav-tabs" aria-label="主导航">
-          <button class="nav-tab active" data-tab="games">游玩</button>
-          <button class="nav-tab" data-tab="trophies">奖杯</button>
-          <button class="nav-tab" data-tab="media">媒体</button>
+        <nav class="nav-tabs" aria-label="Primary navigation">
+          <button class="nav-tab active" data-tab="games" data-i18n="nav.games">游玩</button>
+          <button class="nav-tab" data-tab="trophies" data-i18n="nav.trophies">奖杯</button>
+          <button class="nav-tab" data-tab="media" data-i18n="nav.media">媒体</button>
         </nav>
       </div>
 
       <div class="topbar-right">
-        <div class="status-pill" id="console-status-pill" title="PS5 主机状态">
+        <button class="status-pill" id="console-status-pill" title="PS5 主机状态" type="button">
           <span class="status-dot"></span>
           <span class="status-text">检测中…</span>
-        </div>
-        <button class="icon-btn" id="btn-sync" title="立即同步" aria-label="立即同步"></button>
-        <button class="icon-btn" id="btn-storage" title="存储与同步" aria-label="存储与同步"></button>
-        <button class="profile-pill" id="profile-pill" title="个人奖杯等级">
-          <span class="profile-avatar" id="profile-avatar">U</span>
-          <span class="profile-name" id="profile-name">User1</span>
-          <span class="level-badge" id="profile-level">Lv.1</span>
         </button>
+        <button class="icon-btn" id="btn-sync" title="立即同步" aria-label="立即同步"></button>
+        <button class="icon-btn" id="btn-storage" title="存储与连接设置" aria-label="存储与连接设置"></button>
+        <div class="profile-anchor">
+          <button class="profile-pill" id="profile-pill" title="个人奖杯等级">
+            <span class="profile-avatar" id="profile-avatar">U</span>
+            <span class="profile-name" id="profile-name">User1</span>
+            <span class="level-badge" id="profile-level">Lv.1</span>
+          </button>
+          <div id="profile-popover-root"></div>
+        </div>
       </div>
     </header>
 
     <main id="main-content" class="main-content"></main>
 
-    <nav class="mobile-dock" aria-label="底部导航">
+    <nav class="mobile-dock" aria-label="Bottom navigation">
       <button class="dock-btn active" data-tab="games">
         <span class="dock-icon" data-icon="games"></span>
-        <span>游玩</span>
+        <span data-i18n="nav.games">游玩</span>
       </button>
       <button class="dock-btn" data-tab="trophies">
         <span class="dock-icon" data-icon="trophies"></span>
-        <span>奖杯</span>
+        <span data-i18n="nav.trophies">奖杯</span>
       </button>
       <button class="dock-btn" data-tab="media">
         <span class="dock-icon" data-icon="media"></span>
-        <span>媒体</span>
+        <span data-i18n="nav.media">媒体</span>
       </button>
     </nav>
   </div>
 
   <div id="drawer-root"></div>
+  <div id="modal-root"></div>
+  <div id="pin-modal-root"></div>
   <div id="lightbox-root"></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 

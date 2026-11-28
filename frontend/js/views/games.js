@@ -3,13 +3,16 @@
 import { api } from "../api.js";
 import { openLightbox } from "../components/lightbox.js";
 import { trophyGradeSvg, uiIcons } from "../icons.js";
+import { t } from "../i18n.js";
 import { esc, formatDuration, formatPlaytime, formatRelativeTime, showToast } from "../utils.js";
 
-export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigateToMedia }) {
+export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigateToMedia, onOpenConnection }) {
   let games = [];
   let selectedId = "";
   let showLibrary = false;
   let online = false;
+  let configured = true;
+  let canLaunch = false;
   let containerEl = null;
 
   function selectedGame() {
@@ -26,7 +29,13 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
     syncHero();
 
     if (!games.length) {
-      containerEl.innerHTML = `<div class="empty-state">尚未同步到游戏记录。请确认 PS5 已开启并注入 helper，然后点击右上角同步按钮。</div>`;
+      containerEl.innerHTML = `
+        <div class="empty-state" style="display:flex;flex-direction:column;align-items:center;gap:14px">
+          <div>${esc(configured ? t("games.empty_synced") : t("games.empty_unconfigured"))}</div>
+          ${!configured ? `<button class="btn-primary-ps" id="btn-empty-connect">${esc(t("games.configure_now"))}</button>` : ""}
+        </div>
+      `;
+      containerEl.querySelector("#btn-empty-connect")?.addEventListener("click", () => onOpenConnection?.());
       return;
     }
 
@@ -35,10 +44,10 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
         <section>
           <div class="library-header">
             <div>
-              <h2 class="section-title">全部游戏库</h2>
-              <div class="section-sub tabular">${games.length} 款历史与已安装游戏</div>
+              <h2 class="section-title">${esc(t("games.all_library"))}</h2>
+              <div class="section-sub tabular">${esc(t("games.lib_sub", { count: games.length }))}</div>
             </div>
-            <button class="library-toggle-btn" id="btn-back-stage">${uiIcons.back} 返回主界面</button>
+            <button class="library-toggle-btn" id="btn-back-stage">${uiIcons.back} ${esc(t("games.back_stage"))}</button>
           </div>
           <div class="library-grid">
             ${games
@@ -52,7 +61,7 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
                   <div class="library-card-body">
                     <div class="library-card-name">${esc(g.name)}</div>
                     <div class="library-card-meta tabular">
-                      <span>${esc(g.platform)} · ${g.is_installed ? "已安装" : "已归档"}</span>
+                      <span>${esc(g.platform)} · ${esc(g.is_installed ? t("games.installed") : t("games.archived"))}</span>
                       <span>${esc(formatPlaytime(g.playtime_seconds))}</span>
                     </div>
                   </div>
@@ -97,39 +106,39 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               )
               .join("")}
           </div>
-          <button class="library-toggle-btn" id="btn-open-library">${uiIcons.grid} <span>游戏库 (${games.length})</span></button>
+          <button class="library-toggle-btn" id="btn-open-library">${uiIcons.grid} <span>${esc(t("games.library_count", { count: games.length }))}</span></button>
         </div>
 
         <section class="hero-stage">
           <div class="hero-left">
             <div class="hero-tags">
               <span class="pill ps5">${esc(g.platform)}</span>
-              <span class="pill ${g.is_installed ? "installed" : "archived"}">${g.is_installed ? "已安装" : "已卸载 · 历史记录"}</span>
+              <span class="pill ${g.is_installed ? "installed" : "archived"}">${esc(g.is_installed ? t("games.installed_tag") : t("games.archived_tag"))}</span>
               ${g.content_version ? `<span class="pill tabular">v${esc(g.content_version)}</span>` : ""}
             </div>
 
             <h1 class="hero-title">${esc(g.name)}</h1>
 
             <div class="hero-metrics tabular">
-              <div class="metric-item"><span>累计游玩</span><span class="metric-val">${esc(formatPlaytime(g.playtime_seconds))}</span></div>
-              <div class="metric-item"><span>上次游玩</span><span class="metric-val">${esc(formatRelativeTime(g.last_played_at))}</span></div>
-              ${g.launches > 0 ? `<div class="metric-item"><span>启动</span><span class="metric-val">${g.launches} 次</span></div>` : ""}
+              <div class="metric-item"><span>${esc(t("games.playtime"))}</span><span class="metric-val">${esc(formatPlaytime(g.playtime_seconds))}</span></div>
+              <div class="metric-item"><span>${esc(t("games.last_played"))}</span><span class="metric-val">${esc(formatRelativeTime(g.last_played_at))}</span></div>
+              ${g.launches > 0 ? `<div class="metric-item"><span>${esc(t("games.launches"))}</span><span class="metric-val">${esc(t("games.launches_val", { count: g.launches }))}</span></div>` : ""}
             </div>
 
             <div class="hero-actions">
               ${
-                online && g.is_installed
-                  ? `<button class="btn-primary-ps" id="btn-launch-game">${uiIcons.play} <span>在 PS5 上启动</span></button>`
+                online && g.is_installed && canLaunch
+                  ? `<button class="btn-primary-ps" id="btn-launch-game">${uiIcons.play} <span>${esc(t("games.launch"))}</span></button>`
                   : ""
               }
               ${
                 tr
-                  ? `<button class="btn-glass" id="btn-go-trophies">查看奖杯 · ${tr.progress_pct}%</button>`
+                  ? `<button class="btn-glass" id="btn-go-trophies">${esc(t("games.view_trophies", { pct: tr.progress_pct }))}</button>`
                   : ""
               }
               ${
                 g.media_count > 0
-                  ? `<button class="btn-glass" id="btn-go-media">媒体库 · ${g.media_count}</button>`
+                  ? `<button class="btn-glass" id="btn-go-media">${esc(t("games.media_count", { count: g.media_count }))}</button>`
                   : ""
               }
             </div>
@@ -140,9 +149,9 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               tr
                 ? `<button class="glass-panel trophy-summary-card clickable" id="card-go-trophies" style="text-align:left;width:100%">
                     <div>
-                      <div style="font-size:12px;color:var(--text-dim)">奖杯进度</div>
+                      <div style="font-size:12px;color:var(--text-dim)">${esc(t("games.trophy_progress"))}</div>
                       <div class="tabular" style="font-size:24px;font-weight:800;margin-top:2px">${tr.progress_pct}%</div>
-                      <div class="tabular" style="font-size:12px;color:var(--text-dim)">${tr.earned_count} / ${tr.total_count} 已解锁</div>
+                      <div class="tabular" style="font-size:12px;color:var(--text-dim)">${esc(t("games.unlocked_count", { earned: tr.earned_count, total: tr.total_count }))}</div>
                     </div>
                     <div class="trophy-grades-row">
                       <span class="grade-chip">${trophyGradeSvg("platinum", 17)} ${tr.platinum.earned}</span>
@@ -158,8 +167,8 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               g.recent_media.length
                 ? `<div class="glass-panel">
                     <div class="captures-strip-head">
-                      <span>最近截图与录像</span>
-                      <button class="link-subtle" id="strip-see-all">全部 ${g.media_count} 项</button>
+                      <span>${esc(t("games.recent_captures"))}</span>
+                      <button class="link-subtle" id="strip-see-all">${esc(t("games.see_all", { count: g.media_count }))}</button>
                     </div>
                     <div class="captures-mini-grid">
                       ${g.recent_media
@@ -195,9 +204,9 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
       btn.disabled = true;
       try {
         await api.launchGame(g.title_id);
-        showToast(`已在 PS5 上启动 ${g.name}`);
+        showToast(t("toast.launch_ok", { name: g.name }));
       } catch (err) {
-        showToast(`启动失败：${err.message}`);
+        showToast(t("toast.launch_fail", { msg: err.message }));
       } finally {
         btn.disabled = false;
       }
@@ -228,12 +237,21 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
   return {
     async mount(el, statusData) {
       containerEl = el;
-      online = Boolean(statusData?.online);
+      if (statusData) {
+        online = Boolean(statusData.online);
+        configured = statusData.configured !== false;
+        canLaunch = Boolean(statusData.capabilities?.launch);
+      }
       await refresh();
     },
-    setOnline(isOnline) {
-      if (online !== isOnline) {
-        online = isOnline;
+    setStatusData(st) {
+      const nextOnline = Boolean(st?.online);
+      const nextCfg = st?.configured !== false;
+      const nextLaunch = Boolean(st?.capabilities?.launch);
+      if (online !== nextOnline || configured !== nextCfg || canLaunch !== nextLaunch) {
+        online = nextOnline;
+        configured = nextCfg;
+        canLaunch = nextLaunch;
         render();
       }
     },

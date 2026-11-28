@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.parsers.appdb import parse_appdb, parse_appdb_timestamp
+from backend.parsers.appdb import parse_appdb, parse_appdb_timestamp, verify_sqlite_integrity
 from backend.parsers.npbind import parse_npbind
 from backend.parsers.t2pd import parse_trophy_states, trophy_time_to_unix
 from backend.parsers.trophy_level import compute_trophy_level, game_progress_pct
@@ -182,6 +182,29 @@ class TestParsers(unittest.TestCase):
             self.assertNotIn("NPXS40075", rows)
             self.assertEqual(rows["PPSA38500"]["playtime_seconds"], 11686)
             self.assertEqual(rows["PPSA38500"]["last_played_at"], 1795786457)
+            self.assertTrue(verify_sqlite_integrity(dbp))
+
+    def test_appdb_integrity_rejects_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            garbage = tmp / "garbage.db"
+            garbage.write_bytes(b"not a sqlite file at all" * 20)
+            self.assertFalse(verify_sqlite_integrity(garbage))
+
+            corrupt = tmp / "corrupt.db"
+            con = sqlite3.connect(corrupt)
+            con.execute("CREATE TABLE t (x TEXT)")
+            for i in range(40):
+                con.execute("INSERT INTO t VALUES (?)", (f"row-{i}-" + ("x" * 120),))
+            con.commit()
+            con.close()
+
+            raw = bytearray(corrupt.read_bytes())
+            self.assertGreater(len(raw), 4096)
+            for idx in range(4096, min(len(raw), 4600)):
+                raw[idx] ^= 0xFF
+            corrupt.write_bytes(bytes(raw))
+            self.assertFalse(verify_sqlite_integrity(corrupt))
 
 
 if __name__ == "__main__":

@@ -77,6 +77,21 @@ def _pick_iconinfo_tables(cur: sqlite3.Cursor, uid: int | None) -> list[str]:
     return tables
 
 
+def verify_sqlite_integrity(db_path: Path) -> bool:
+    """Run SQLite PRAGMA quick_check to reject half-copied or corrupt databases."""
+    try:
+        conn = _open_readonly(db_path)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        return bool(row and str(row[0]).lower() == "ok")
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
 def parse_appdb(db_path: Path, uid: int | None = None) -> dict[str, dict[str, Any]]:
     """Read game metadata, playedTimeOnConsole, and lastPlayedDateOnConsole from app.db."""
     conn = _open_readonly(db_path)

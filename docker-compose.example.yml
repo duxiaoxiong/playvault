@@ -1,0 +1,26 @@
+# PlayVault 2.0 standalone deployment (works directly with PS5 ftpsrv / etaHEN FTP)
+services:
+  playvault:
+    image: ghcr.io/duxiaoxiong/playvault:latest
+    # Or build from local source:
+    # build: .
+    container_name: playvault
+    restart: unless-stopped
+    ports:
+      - "19120:19120"
+    volumes:
+      - ./data:/data
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "19120"
+      # Optional: configure PS5 connection in Web UI on first launch, or pre-fill via env:
+      # PROVIDER: "ftp"               # ftp (default standalone) or ps5upload (optional enhanced)
+      # CONSOLE: "192.168.1.50"       # Your PS5 LAN IP
+      # FTP_PORT: "2121"              # ftpsrv (:2121) or etaHEN built-in FTP (:1337)
+      # FTP_USER: "anonymous"
+      # FTP_PASS: ""
+      # ENGINE: "http://ps5upload:19113"  # Only needed when PROVIDER=ps5upload
+      # ADMIN_PIN: ""                 # Set a PIN to protect write/sync/delete actions (read-only view remains open)
+      # STATUS_POLL_SEC: "60"
+      # SYNC_INTERVAL_SEC: "1800"
+      # VIDEO_CACHE_LIMIT_MB: "10240"

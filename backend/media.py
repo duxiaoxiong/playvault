@@ -7,7 +7,6 @@ import subprocess
 from io import BytesIO
 from pathlib import Path
 
-import imagecodecs
 import numpy as np
 from PIL import Image
 
@@ -48,6 +47,8 @@ def _tone_map(lin: np.ndarray, target_nits: float = 160.0, knee: float = 0.78) -
 def _decode_to_rgb_u8(src_path: Path) -> np.ndarray:
     suffix = src_path.suffix.lower()
     if suffix == ".jxr":
+        import imagecodecs
+
         arr = imagecodecs.jpegxr_decode(src_path.read_bytes())
         if arr.ndim == 2:
             arr = np.repeat(arr[:, :, None], 3, axis=2)
@@ -64,10 +65,15 @@ def _decode_to_rgb_u8(src_path: Path) -> np.ndarray:
         return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
 
-def convert_screenshot(src_path: Path, full_dest: Path, thumb_dest: Path) -> tuple[int, int, int]:
+def convert_screenshot(
+    src_path: Path, full_dest: Path, thumb_dest: Path, max_width: int = 0
+) -> tuple[int, int, int]:
     """Decode PS5 screenshot (.jxr/.jpg/.png) and write full JPEG + 640px thumbnail."""
     rgb = _decode_to_rgb_u8(src_path)
     img = Image.fromarray(rgb, mode="RGB")
+    if max_width and max_width > 0 and img.width > max_width:
+        new_h = max(1, int(round(img.height * (max_width / img.width))))
+        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
     width, height = img.size
 
     full_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -258,9 +264,11 @@ def repair_archived_videos() -> int:
 
 
 def enforce_video_cache_limit() -> dict:
-    """Evict oldest un-favorited archived video files until total video cache <= configured MB limit."""
+    """Evict oldest un-favorited archived video files until total video cache <= configured MB limit (0 = unlimited)."""
     limit_mb = get_int_setting("video_cache_limit_mb", 10240)
-    limit_bytes = max(0, limit_mb) * 1024 * 1024
+    if limit_mb <= 0:
+        return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": 0}
+    limit_bytes = limit_mb * 1024 * 1024
 
     evicted_count = 0
     freed_bytes = 0
