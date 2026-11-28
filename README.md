@@ -2,14 +2,14 @@
 
 A sleek, self-hosted personal PlayStation 5 hub — archiving playtime, Sony trophies, HDR JPEG-XR screenshots, and MP4 captures locally, inspired by the PS5 Home Screen glass UI.
 
-**Standalone in 2.0:** Works out of the box against a jailbroken PS5's built-in FTP server (`ftpsrv :2121` or `etaHEN :1337`) with zero extra daemon dependencies. Optionally integrates with [`ps5upload-engine`](https://github.com/GoldHEN/ps5_upload) if you already run it for live running-game telemetry and remote launch.
+**Standalone in 2.2:** Works out of the box against a jailbroken PS5's built-in FTP server (`ftpsrv :2121` or `etaHEN :1337`) with zero extra daemon dependencies. Optionally integrates with [`ps5upload-engine`](https://github.com/GoldHEN/ps5_upload) if you already run it for live running-game telemetry.
 
 ---
 
 ## Features / 功能特性
 
 - **Zero-Dependency FTP Provider (`ftpsrv` / `etaHEN`)**: Serialized single-connection FTP client with fast offline TCP probe, circuit breaker, `MLSD` + `LIST` fallback, gentle large-file pacing, and multi-user profile discovery (`/user/home/*/username.dat`).
-- **Games & Playtime (游玩)**: Merges Sony `app.db` (`tbl_iconinfo_*`) playtime and local launches, caches `icon0.png` and `pic0.png` hero artwork, checks `PRAGMA quick_check` before reading PS5 SQLite databases, and optionally launches installed titles when using `ps5upload`.
+- **Games & Playtime (游玩)**: Merges Sony `app.db` (`tbl_iconinfo_*`) playtime and local/helper history, caches `icon0.png` and `pic0.png` hero artwork, and checks `PRAGMA quick_check` before reading PS5 SQLite databases.
 - **Trophies (奖杯)**: Parses `/user/trophy2/nobackup/conf/*/TROPHY.UCP` and per-user `TRPTITLE.DAT`, extracts trophy icons, computes official Sony Trophy Level (1–999), and toggles hidden trophy spoilers.
 - **HDR Captures & Lossless Video Streaming (媒体)**: Tone-maps `.jxr` (PQ / BT.2020) screenshots to BT.709 JPEGs, normalizes PS5 ring-buffer MP4/WebM `start_time` losslessly (`ffmpeg -c copy`), supports Range streaming (`206`), favorites, on-demand video streaming in `Lite` mode, and two-step confirmed PS5 storage cleanup.
 - **Three Storage Profiles (空间策略档案)**:

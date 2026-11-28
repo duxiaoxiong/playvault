@@ -56,6 +56,11 @@ function applyChromeI18n() {
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     el.textContent = t(el.dataset.i18n);
   });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+    const label = t(el.dataset.i18nAria);
+    el.setAttribute("aria-label", label);
+    el.title = label;
+  });
   const syncBtn = document.getElementById("btn-sync");
   if (syncBtn) {
     syncBtn.title = t("nav.sync_title");

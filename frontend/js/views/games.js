@@ -10,9 +10,7 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
   let games = [];
   let selectedId = "";
   let showLibrary = false;
-  let online = false;
   let configured = true;
-  let canLaunch = false;
   let containerEl = null;
 
   function selectedGame() {
@@ -106,7 +104,7 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               )
               .join("")}
           </div>
-          <button class="library-toggle-btn" id="btn-open-library">${uiIcons.grid} <span>${esc(t("games.library_count", { count: games.length }))}</span></button>
+          <button class="library-toggle-btn" id="btn-open-library">${uiIcons.grid} <span class="lib-label">${esc(t("games.library_label"))}</span><span class="lib-count tabular">${games.length}</span></button>
         </div>
 
         <section class="hero-stage">
@@ -125,23 +123,11 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               ${g.launches > 0 ? `<div class="metric-item"><span>${esc(t("games.launches"))}</span><span class="metric-val">${esc(t("games.launches_val", { count: g.launches }))}</span></div>` : ""}
             </div>
 
-            <div class="hero-actions">
-              ${
-                online && g.is_installed && canLaunch
-                  ? `<button class="btn-primary-ps" id="btn-launch-game">${uiIcons.play} <span>${esc(t("games.launch"))}</span></button>`
-                  : ""
-              }
-              ${
-                tr
-                  ? `<button class="btn-glass" id="btn-go-trophies">${esc(t("games.view_trophies", { pct: tr.progress_pct }))}</button>`
-                  : ""
-              }
-              ${
-                g.media_count > 0
-                  ? `<button class="btn-glass" id="btn-go-media">${esc(t("games.media_count", { count: g.media_count }))}</button>`
-                  : ""
-              }
-            </div>
+            ${
+              g.media_count > 0 && !g.recent_media.length
+                ? `<div class="hero-actions"><button class="btn-glass" id="btn-go-media">${esc(t("games.media_count", { count: g.media_count }))}</button></div>`
+                : ""
+            }
           </div>
 
           <div class="hero-right">
@@ -149,7 +135,10 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
               tr
                 ? `<button class="glass-panel trophy-summary-card clickable" id="card-go-trophies" style="text-align:left;width:100%">
                     <div>
-                      <div style="font-size:12px;color:var(--text-dim)">${esc(t("games.trophy_progress"))}</div>
+                      <div class="card-head-row">
+                        <span>${esc(t("games.trophy_progress"))}</span>
+                        <span class="card-chevron">${uiIcons.next}</span>
+                      </div>
                       <div class="tabular" style="font-size:24px;font-weight:800;margin-top:2px">${tr.progress_pct}%</div>
                       <div class="tabular" style="font-size:12px;color:var(--text-dim)">${esc(t("games.unlocked_count", { earned: tr.earned_count, total: tr.total_count }))}</div>
                     </div>
@@ -199,20 +188,7 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
       showLibrary = true;
       render();
     });
-    containerEl.querySelector("#btn-launch-game")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        await api.launchGame(g.title_id);
-        showToast(t("toast.launch_ok", { name: g.name }));
-      } catch (err) {
-        showToast(t("toast.launch_fail", { msg: err.message }));
-      } finally {
-        btn.disabled = false;
-      }
-    });
     const goTrophies = () => tr && navigateToTrophySet(tr.np_comm_id);
-    containerEl.querySelector("#btn-go-trophies")?.addEventListener("click", goTrophies);
     containerEl.querySelector("#card-go-trophies")?.addEventListener("click", goTrophies);
     containerEl.querySelector("#btn-go-media")?.addEventListener("click", () => navigateToMedia(g.title_id));
     containerEl.querySelector("#strip-see-all")?.addEventListener("click", () => navigateToMedia(g.title_id));
@@ -238,20 +214,14 @@ export function createGamesView({ setHeroBackdrop, navigateToTrophySet, navigate
     async mount(el, statusData) {
       containerEl = el;
       if (statusData) {
-        online = Boolean(statusData.online);
         configured = statusData.configured !== false;
-        canLaunch = Boolean(statusData.capabilities?.launch);
       }
       await refresh();
     },
     setStatusData(st) {
-      const nextOnline = Boolean(st?.online);
       const nextCfg = st?.configured !== false;
-      const nextLaunch = Boolean(st?.capabilities?.launch);
-      if (online !== nextOnline || configured !== nextCfg || canLaunch !== nextLaunch) {
-        online = nextOnline;
+      if (configured !== nextCfg) {
         configured = nextCfg;
-        canLaunch = nextLaunch;
         render();
       }
     },
