@@ -319,7 +319,12 @@ def _sync_games_and_assets(
         if trophy_set_id:
             npbind_by_title[tid] = trophy_set_id
 
-        merged_playtime = max(int(ex.get("playtime_seconds") or 0), appdb_sec, helper_sec)
+        effective_appdb = max(int(ex.get("appdb_seconds") or 0), appdb_sec)
+        merged_playtime = (
+            effective_appdb
+            if effective_appdb > 0
+            else max(int(ex.get("playtime_seconds") or 0), helper_sec)
+        )
         merged_last = max(int(ex.get("last_played_at") or 0), appdb_last, helper_last)
         first_seen = int(ex.get("first_seen_at") or 0) or now
 
@@ -342,7 +347,11 @@ def _sync_games_and_assets(
                     helper_seconds = MAX(games.helper_seconds, excluded.helper_seconds),
                     helper_launches = MAX(games.helper_launches, excluded.helper_launches),
                     helper_last_seen = MAX(games.helper_last_seen, excluded.helper_last_seen),
-                    playtime_seconds = MAX(games.playtime_seconds, excluded.playtime_seconds),
+                    playtime_seconds = CASE
+                        WHEN MAX(games.appdb_seconds, excluded.appdb_seconds) > 0
+                        THEN MAX(games.appdb_seconds, excluded.appdb_seconds)
+                        ELSE MAX(games.playtime_seconds, excluded.playtime_seconds)
+                    END,
                     last_played_at = MAX(games.last_played_at, excluded.last_played_at),
                     content_version = CASE WHEN excluded.content_version != '' THEN excluded.content_version ELSE games.content_version END,
                     icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE games.icon_path END,

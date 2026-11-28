@@ -191,6 +191,9 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('sync_interval_migrated_v2', '1')"
             )
+        conn.execute(
+            "UPDATE games SET playtime_seconds = appdb_seconds WHERE appdb_seconds > 0 AND playtime_seconds != appdb_seconds"
+        )
 
 
 def get_settings() -> dict[str, str]:
