@@ -5,6 +5,7 @@ import { openConnectionModal } from "./components/connection_modal.js";
 import { openStorageDrawer } from "./components/storage_drawer.js";
 import { brandLogoSvg, navIconSvg, uiIcons } from "./icons.js";
 import { getResolvedLang, onLangChange, t } from "./i18n.js";
+import { applyTheme, getTheme, syncThemeFromServer } from "./theme.js";
 import { esc, formatRelativeTime, showToast } from "./utils.js";
 import { createGamesView } from "./views/games.js";
 import { createMediaView } from "./views/media.js";
@@ -108,6 +109,7 @@ async function switchTab(tab, opts = {}) {
 
 function updateTopbarStatus(st) {
   latestStatus = st;
+  if (st.ui_theme) syncThemeFromServer(st.ui_theme);
   const pill = document.getElementById("console-status-pill");
   const txt = pill.querySelector(".status-text");
   const isConfigured = st.configured !== false;
@@ -318,6 +320,7 @@ onLangChange(() => {
 });
 
 (async function init() {
+  applyTheme(getTheme(), { persistLocal: false });
   applyChromeI18n();
   const hash = (window.location.hash || "").replace("#", "");
   const initialTab = ["games", "trophies", "media"].includes(hash) ? hash : "games";

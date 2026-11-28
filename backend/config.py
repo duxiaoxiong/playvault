@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 PORT = int(os.environ.get("PORT", "19120"))
 ENGINE_URL = os.environ.get("ENGINE", "").rstrip("/")
@@ -16,6 +16,15 @@ FTP_PORT = int(os.environ.get("FTP_PORT", "2121"))
 FTP_USER = os.environ.get("FTP_USER", "anonymous")
 FTP_PASS = os.environ.get("FTP_PASS", "")
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "").strip()
+
+VALID_UI_THEMES = (
+    "ps-blue",
+    "cosmic-red",
+    "galactic-purple",
+    "emerald-cyber",
+    "amber-gold",
+    "graphite-oled",
+)
 
 STORAGE_PROFILES = {
     "lite": {

@@ -411,6 +411,41 @@ class TestAdminPinAndEndpoints(unittest.TestCase):
                 self.assertEqual(r_arch.status_code, 200)
                 self.assertEqual(r_arch.json()["settings"]["video_cache_limit_mb"], 0)
 
+    def test_frontend_versioning_and_ui_theme_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_file = tmp / "pv.db"
+            with (
+                patch.object(main_mod, "DATA_DIR", tmp),
+                patch.object(main_mod, "DB_PATH", db_file),
+                patch.object(db_mod, "DB_PATH", db_file),
+                patch.object(media_mod, "DATA_DIR", tmp),
+                patch.object(main_mod, "ADMIN_PIN", "4242"),
+            ):
+                db_mod.init_db()
+                client = TestClient(main_mod.app)
+
+                r_root = client.get("/")
+                self.assertEqual(r_root.status_code, 200)
+                self.assertIn("no-cache", r_root.headers.get("cache-control", ""))
+                self.assertIn(f"{main_mod.FRONTEND_MOUNT}/css/app.css", r_root.text)
+                self.assertIn(f"{main_mod.FRONTEND_MOUNT}/js/app.js", r_root.text)
+
+                r_api_js = client.get(f"{main_mod.FRONTEND_MOUNT}/js/api.js")
+                self.assertEqual(r_api_js.status_code, 200)
+                self.assertIn("immutable", r_api_js.headers.get("cache-control", ""))
+                self.assertIn("getConnection", r_api_js.text)
+
+                hdr = {"X-Admin-Pin": "4242"}
+                r_th = client.patch("/api/settings", json={"ui_theme": "cosmic-red"}, headers=hdr)
+                self.assertEqual(r_th.status_code, 200)
+                self.assertEqual(r_th.json()["settings"]["ui_theme"], "cosmic-red")
+                self.assertEqual(client.get("/api/storage").json()["settings"]["ui_theme"], "cosmic-red")
+                self.assertEqual(client.get("/api/status").json()["ui_theme"], "cosmic-red")
+
+                r_bad = client.patch("/api/settings", json={"ui_theme": "not-a-theme"}, headers=hdr)
+                self.assertEqual(r_bad.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,13 @@
 :root {
   --bg: #06090f;
+  --bg-rgb: 6, 9, 15;
+  --bg-radial-1: rgba(0, 112, 209, 0.16);
+  --bg-radial-2: rgba(16, 40, 82, 0.25);
   --surface: rgba(15, 22, 35, 0.58);
   --surface-strong: rgba(12, 18, 29, 0.84);
+  --surface-panel: rgba(11, 17, 27, 0.95);
+  --surface-card-solid: #0c1320;
+  --surface-tile: rgba(20, 29, 46, 0.85);
   --surface-hover: rgba(255, 255, 255, 0.09);
   --border: rgba(255, 255, 255, 0.09);
   --border-bright: rgba(255, 255, 255, 0.24);
@@ -10,6 +16,10 @@
   --text-muted: #66758f;
   --ps-blue: #0070d1;
   --ps-glow: #3aa0ff;
+  --ps-accent-rgb: 0, 112, 209;
+  --ps-glow-rgb: 58, 160, 255;
+  --accent-soft-text: #cce7ff;
+  --avatar-grad-end: #123c77;
   --ok: #3cd070;
   --warn: #f5b942;
   --danger: #ff5d6c;
@@ -19,6 +29,106 @@
   --bronze: #d28a5a;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --radius-card: 18px;
+}
+
+[data-theme="cosmic-red"] {
+  --bg: #0e0609;
+  --bg-rgb: 14, 6, 9;
+  --bg-radial-1: rgba(217, 28, 72, 0.19);
+  --bg-radial-2: rgba(92, 16, 36, 0.28);
+  --surface: rgba(28, 13, 19, 0.62);
+  --surface-strong: rgba(24, 10, 16, 0.86);
+  --surface-panel: rgba(22, 10, 15, 0.96);
+  --surface-card-solid: #1a0c12;
+  --surface-tile: rgba(38, 16, 25, 0.86);
+  --text-dim: #bfa1ab;
+  --text-muted: #8a6b75;
+  --ps-blue: #d91c48;
+  --ps-glow: #ff4d79;
+  --ps-accent-rgb: 217, 28, 72;
+  --ps-glow-rgb: 255, 77, 121;
+  --accent-soft-text: #ffd6e0;
+  --avatar-grad-end: #6e0f29;
+}
+
+[data-theme="galactic-purple"] {
+  --bg: #090612;
+  --bg-rgb: 9, 6, 18;
+  --bg-radial-1: rgba(124, 58, 237, 0.2);
+  --bg-radial-2: rgba(54, 22, 108, 0.3);
+  --surface: rgba(20, 15, 36, 0.6);
+  --surface-strong: rgba(16, 11, 29, 0.86);
+  --surface-panel: rgba(15, 11, 27, 0.96);
+  --surface-card-solid: #140f24;
+  --surface-tile: rgba(30, 21, 52, 0.86);
+  --text-dim: #aea3c9;
+  --text-muted: #766a94;
+  --ps-blue: #7c3aed;
+  --ps-glow: #b784ff;
+  --ps-accent-rgb: 124, 58, 237;
+  --ps-glow-rgb: 183, 132, 255;
+  --accent-soft-text: #e6d6ff;
+  --avatar-grad-end: #3f1d82;
+}
+
+[data-theme="emerald-cyber"] {
+  --bg: #050d0c;
+  --bg-rgb: 5, 13, 12;
+  --bg-radial-1: rgba(5, 150, 105, 0.18);
+  --bg-radial-2: rgba(12, 66, 56, 0.28);
+  --surface: rgba(11, 26, 23, 0.6);
+  --surface-strong: rgba(9, 21, 19, 0.86);
+  --surface-panel: rgba(8, 20, 18, 0.96);
+  --surface-card-solid: #0a1b18;
+  --surface-tile: rgba(14, 36, 31, 0.86);
+  --text-dim: #92bab0;
+  --text-muted: #5d877d;
+  --ps-blue: #059669;
+  --ps-glow: #2ee6a8;
+  --ps-accent-rgb: 5, 150, 105;
+  --ps-glow-rgb: 46, 230, 168;
+  --accent-soft-text: #ccffec;
+  --avatar-grad-end: #0c4d3b;
+}
+
+[data-theme="amber-gold"] {
+  --bg: #0b0906;
+  --bg-rgb: 11, 9, 6;
+  --bg-radial-1: rgba(217, 130, 24, 0.18);
+  --bg-radial-2: rgba(82, 54, 14, 0.26);
+  --surface: rgba(26, 21, 13, 0.6);
+  --surface-strong: rgba(22, 17, 10, 0.86);
+  --surface-panel: rgba(20, 16, 10, 0.96);
+  --surface-card-solid: #18130b;
+  --surface-tile: rgba(36, 28, 17, 0.86);
+  --text-dim: #bfb29b;
+  --text-muted: #877a63;
+  --ps-blue: #d98218;
+  --ps-glow: #ffbe4f;
+  --ps-accent-rgb: 217, 130, 24;
+  --ps-glow-rgb: 255, 190, 79;
+  --accent-soft-text: #ffebc7;
+  --avatar-grad-end: #6b3f08;
+}
+
+[data-theme="graphite-oled"] {
+  --bg: #030406;
+  --bg-rgb: 3, 4, 6;
+  --bg-radial-1: rgba(79, 109, 154, 0.12);
+  --bg-radial-2: rgba(34, 42, 58, 0.2);
+  --surface: rgba(14, 16, 22, 0.65);
+  --surface-strong: rgba(10, 12, 16, 0.88);
+  --surface-panel: rgba(9, 10, 14, 0.97);
+  --surface-card-solid: #0c0e13;
+  --surface-tile: rgba(20, 23, 30, 0.9);
+  --text-dim: #9aa3b2;
+  --text-muted: #656e7d;
+  --ps-blue: #4f6d9a;
+  --ps-glow: #9bc4ff;
+  --ps-accent-rgb: 79, 109, 154;
+  --ps-glow-rgb: 155, 196, 255;
+  --accent-soft-text: #dce8fb;
+  --avatar-grad-end: #24334a;
 }
 
 * {
@@ -55,9 +165,9 @@ button {
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
-  background: radial-gradient(circle at 75% 15%, rgba(0, 112, 209, 0.16), transparent 55%),
-              radial-gradient(circle at 20% 80%, rgba(16, 40, 82, 0.25), transparent 60%),
-              #06090f;
+  background: radial-gradient(circle at 75% 15%, var(--bg-radial-1), transparent 55%),
+              radial-gradient(circle at 20% 80%, var(--bg-radial-2), transparent 60%),
+              var(--bg);
 }
 
 .hero-img {
@@ -87,8 +197,8 @@ button {
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(90deg, rgba(6, 9, 15, 0.92) 0%, rgba(6, 9, 15, 0.65) 45%, rgba(6, 9, 15, 0.25) 100%),
-    linear-gradient(180deg, rgba(6, 9, 15, 0.72) 0%, rgba(6, 9, 15, 0.12) 32%, rgba(6, 9, 15, 0.78) 76%, #06090f 100%);
+    linear-gradient(90deg, rgba(var(--bg-rgb), 0.92) 0%, rgba(var(--bg-rgb), 0.65) 45%, rgba(var(--bg-rgb), 0.25) 100%),
+    linear-gradient(180deg, rgba(var(--bg-rgb), 0.72) 0%, rgba(var(--bg-rgb), 0.12) 32%, rgba(var(--bg-rgb), 0.78) 76%, var(--bg) 100%);
 }
 
 /* ---------------- Shell & Top Bar ---------------- */
@@ -109,7 +219,7 @@ button {
   justify-content: space-between;
   gap: 16px;
   padding: 14px clamp(16px, 4vw, 48px);
-  background: linear-gradient(180deg, rgba(6, 9, 15, 0.85) 0%, rgba(6, 9, 15, 0.35) 75%, transparent 100%);
+  background: linear-gradient(180deg, rgba(var(--bg-rgb), 0.85) 0%, rgba(var(--bg-rgb), 0.35) 75%, transparent 100%);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
@@ -208,7 +318,7 @@ button {
 
 .status-pill.playing .status-dot {
   background: var(--ps-glow);
-  box-shadow: 0 0 12px rgba(58, 160, 255, 0.9);
+  box-shadow: 0 0 12px rgba(var(--ps-glow-rgb), 0.9);
 }
 
 .icon-btn {
@@ -260,7 +370,7 @@ button {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  background: linear-gradient(135deg, var(--ps-blue), #123c77);
+  background: linear-gradient(135deg, var(--ps-blue), var(--avatar-grad-end));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -340,7 +450,7 @@ button {
   height: 78px;
   border-radius: 18px;
   overflow: hidden;
-  background: rgba(20, 29, 46, 0.85);
+  background: var(--surface-tile);
   border: 2px solid rgba(255, 255, 255, 0.08);
   transition: transform 0.28s var(--ease), border-color 0.28s var(--ease), box-shadow 0.28s var(--ease), opacity 0.28s var(--ease);
 }
@@ -357,7 +467,7 @@ button {
 .game-tile.selected {
   transform: scale(1.1);
   border-color: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), 0 0 24px rgba(58, 160, 255, 0.35);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), 0 0 24px rgba(var(--ps-glow-rgb), 0.35);
   opacity: 1;
   z-index: 2;
 }
@@ -389,7 +499,7 @@ button {
   border-radius: 6px;
   font-size: 9px;
   font-weight: 700;
-  background: rgba(6, 9, 15, 0.78);
+  background: rgba(var(--bg-rgb), 0.78);
   color: rgba(255, 255, 255, 0.85);
   letter-spacing: 0.03em;
 }
@@ -453,9 +563,9 @@ button {
 }
 
 .pill.ps5 {
-  background: rgba(0, 112, 209, 0.28);
-  border-color: rgba(58, 160, 255, 0.45);
-  color: #cce7ff;
+  background: rgba(var(--ps-accent-rgb), 0.28);
+  border-color: rgba(var(--ps-glow-rgb), 0.45);
+  color: var(--accent-soft-text);
 }
 
 .pill.installed {
@@ -522,7 +632,7 @@ button {
 
 .btn-primary-ps:hover:not(:disabled) {
   transform: translateY(-1px) scale(1.02);
-  box-shadow: 0 14px 34px rgba(58, 160, 255, 0.28);
+  box-shadow: 0 14px 34px rgba(var(--ps-glow-rgb), 0.28);
 }
 
 .btn-primary-ps:disabled {
@@ -646,7 +756,7 @@ button {
   border-radius: 6px;
   font-size: 10px;
   font-weight: 700;
-  background: rgba(6, 9, 15, 0.78);
+  background: rgba(var(--bg-rgb), 0.78);
   color: #fff;
 }
 
@@ -696,7 +806,7 @@ button {
 .library-card-art {
   position: relative;
   aspect-ratio: 16 / 9;
-  background: #0c1320;
+  background: var(--surface-card-solid);
   overflow: hidden;
 }
 
@@ -875,7 +985,7 @@ button {
 
 .trophy-set-row:hover {
   border-color: var(--border-bright);
-  background: rgba(20, 30, 46, 0.72);
+  background: var(--surface-hover);
   transform: translateY(-1px);
 }
 
@@ -884,7 +994,7 @@ button {
   height: 64px;
   border-radius: 14px;
   object-fit: cover;
-  background: #0d1624;
+  background: var(--surface-card-solid);
 }
 
 .progress-bar-track {
@@ -1064,7 +1174,7 @@ button {
   aspect-ratio: 16 / 9;
   border-radius: 14px;
   overflow: hidden;
-  background: #0c1320;
+  background: var(--surface-card-solid);
   border: 1px solid rgba(255, 255, 255, 0.08);
   transition: transform 0.25s var(--ease), border-color 0.25s var(--ease), box-shadow 0.25s var(--ease);
 }
@@ -1085,7 +1195,7 @@ button {
 .media-card-overlay {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(6, 9, 15, 0.35) 0%, transparent 40%, rgba(6, 9, 15, 0.85) 100%);
+  background: linear-gradient(180deg, rgba(var(--bg-rgb), 0.35) 0%, transparent 40%, rgba(var(--bg-rgb), 0.85) 100%);
   opacity: 0;
   transition: opacity 0.22s var(--ease);
   display: flex;
@@ -1115,7 +1225,7 @@ button {
   border-radius: 8px;
   font-size: 11px;
   font-weight: 700;
-  background: rgba(6, 9, 15, 0.78);
+  background: rgba(var(--bg-rgb), 0.78);
   backdrop-filter: blur(8px);
   color: #fff;
 }
@@ -1135,7 +1245,7 @@ button {
   border-radius: 8px;
   font-size: 11px;
   font-weight: 700;
-  background: rgba(6, 9, 15, 0.8);
+  background: rgba(var(--bg-rgb), 0.8);
   color: #fff;
 }
 
@@ -1144,7 +1254,7 @@ button {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(4, 7, 12, 0.94);
+  background: rgba(var(--bg-rgb), 0.94);
   backdrop-filter: blur(22px);
   display: flex;
   flex-direction: column;
@@ -1185,7 +1295,7 @@ button {
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: rgba(15, 22, 35, 0.75);
+  background: var(--surface-strong);
   border: 1px solid rgba(255, 255, 255, 0.16);
   display: grid;
   place-items: center;
@@ -1248,7 +1358,7 @@ button {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(4, 7, 12, 0.65);
+  background: rgba(var(--bg-rgb), 0.68);
   backdrop-filter: blur(8px);
   display: flex;
   justify-content: flex-end;
@@ -1258,7 +1368,7 @@ button {
   width: min(460px, 100vw);
   height: 100dvh;
   overflow-y: auto;
-  background: rgba(11, 17, 27, 0.95);
+  background: var(--surface-panel);
   border-left: 1px solid var(--border);
   padding: 24px 22px 40px;
   display: flex;
@@ -1348,7 +1458,7 @@ button {
 .toast {
   padding: 11px 18px;
   border-radius: 999px;
-  background: rgba(16, 24, 38, 0.92);
+  background: var(--surface-panel);
   border: 1px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(18px);
   font-size: 13px;
@@ -1409,7 +1519,7 @@ button {
     grid-template-columns: repeat(3, 1fr);
     padding: 6px;
     border-radius: 22px;
-    background: rgba(12, 18, 29, 0.86);
+    background: var(--surface-strong);
     border: 1px solid rgba(255, 255, 255, 0.12);
     backdrop-filter: blur(26px);
     -webkit-backdrop-filter: blur(26px);
@@ -1440,7 +1550,7 @@ button {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(4, 7, 12, 0.72);
+  background: rgba(var(--bg-rgb), 0.74);
   backdrop-filter: blur(12px);
   display: flex;
   align-items: center;
@@ -1457,7 +1567,7 @@ button {
   max-height: 90dvh;
   overflow-y: auto;
   border-radius: 22px;
-  background: rgba(12, 18, 29, 0.96);
+  background: var(--surface-panel);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
   padding: 22px;
@@ -1521,8 +1631,8 @@ button {
 
 .mode-card.active {
   border-color: var(--ps-glow);
-  background: rgba(0, 112, 209, 0.16);
-  box-shadow: 0 0 0 1px rgba(58, 160, 255, 0.35);
+  background: rgba(var(--ps-accent-rgb), 0.18);
+  box-shadow: 0 0 0 1px rgba(var(--ps-glow-rgb), 0.38);
 }
 
 .mode-card-head {
@@ -1634,7 +1744,7 @@ button {
 
 .profile-choice.active {
   border-color: var(--ps-glow);
-  background: rgba(0, 112, 209, 0.16);
+  background: rgba(var(--ps-accent-rgb), 0.18);
 }
 
 .profile-choice strong {
@@ -1659,7 +1769,7 @@ button {
   z-index: 45;
   padding: 12px;
   border-radius: 16px;
-  background: rgba(12, 18, 29, 0.96);
+  background: var(--surface-panel);
   border: 1px solid rgba(255, 255, 255, 0.14);
   backdrop-filter: blur(24px);
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.6);
@@ -1691,8 +1801,8 @@ button {
 }
 
 .profile-popover-item.active {
-  background: rgba(0, 112, 209, 0.16);
-  border-color: rgba(58, 160, 255, 0.35);
+  background: rgba(var(--ps-accent-rgb), 0.18);
+  border-color: rgba(var(--ps-glow-rgb), 0.38);
 }
 
 .profile-switch-btn {
@@ -1741,4 +1851,47 @@ button {
   .form-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.theme-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.theme-swatch-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-align: left;
+  transition: all 0.2s var(--ease);
+}
+
+.theme-swatch-btn:hover {
+  color: #fff;
+  border-color: var(--border-bright);
+  background: var(--surface-hover);
+}
+
+.theme-swatch-btn.active {
+  color: #fff;
+  border-color: var(--ps-glow);
+  background: rgba(var(--ps-accent-rgb), 0.2);
+  box-shadow: 0 0 0 1px rgba(var(--ps-glow-rgb), 0.35);
+}
+
+.theme-swatch-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }

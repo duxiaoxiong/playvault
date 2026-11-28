@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { openConnectionModal } from "./connection_modal.js";
 import { uiIcons } from "../icons.js";
 import { getUiLangPref, setUiLang, t } from "../i18n.js";
+import { THEMES, applyTheme, getTheme } from "../theme.js";
 import { esc, formatBytes, formatDateTime, showToast } from "../utils.js";
 
 const CACHE_PRESETS_MB = [
@@ -42,7 +43,11 @@ export async function openStorageDrawer({ onChanged } = {}) {
   };
 
   const load = async () => {
-    const [st, conn] = await Promise.all([api.getStorage(), api.getConnection()]);
+    const connPromise =
+      typeof api.getConnection === "function"
+        ? api.getConnection()
+        : fetch("/api/connection").then((r) => (r.ok ? r.json() : null));
+    const [st, conn] = await Promise.all([api.getStorage(), connPromise]);
     data = st;
     connInfo = conn;
     render();
@@ -61,6 +66,7 @@ export async function openStorageDrawer({ onChanged } = {}) {
     const limitMb = Number(data.settings.video_cache_limit_mb);
     const syncSec = Number(data.settings.sync_interval_sec);
     const langPref = getUiLangPref();
+    const activeTheme = document.documentElement.dataset.theme || data.settings.ui_theme || getTheme();
 
     const subText = !data.configured
       ? t("drawer.sub_unconfigured")
@@ -185,6 +191,19 @@ export async function openStorageDrawer({ onChanged } = {}) {
           </div>
 
           <div class="drawer-card">
+            <div style="font-size:14px;font-weight:700">${esc(t("drawer.theme_title"))}</div>
+            <div class="theme-swatch-grid">
+              ${THEMES.map(
+                (th) => `
+                <button type="button" class="theme-swatch-btn ${activeTheme === th.id ? "active" : ""}" data-ui-theme="${th.id}">
+                  <span class="theme-swatch-dot" style="background:linear-gradient(135deg, ${th.swatch[0]}, ${th.swatch[1]})"></span>
+                  <span>${esc(t(th.nameKey))}</span>
+                </button>`
+              ).join("")}
+            </div>
+          </div>
+
+          <div class="drawer-card">
             <div style="font-size:14px;font-weight:700">${esc(t("drawer.lang_title"))}</div>
             <div class="filter-pills">
               ${[
@@ -286,6 +305,20 @@ export async function openStorageDrawer({ onChanged } = {}) {
         } catch (err) {
           showToast(err.message);
         }
+      });
+    });
+
+    root.querySelectorAll("[data-ui-theme]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const themeId = btn.dataset.uiTheme;
+        const picked = applyTheme(themeId, { persistLocal: true });
+        render();
+        try {
+          await api.updateSettings({ ui_theme: picked.id });
+        } catch {
+          // keep immediate local theme preview even when PIN dialog is dismissed
+        }
+        showToast(t("toast.theme_updated", { name: t(picked.nameKey) }));
       });
     });
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -79,6 +80,7 @@ class SettingsReq(BaseModel):
     sync_interval_sec: int | None = None
     preferred_lang: str | None = None
     ui_lang: Literal["auto", "zh", "en"] | None = None
+    ui_theme: Literal["ps-blue", "cosmic-red", "galactic-purple", "emerald-cyber", "amber-gold", "graphite-oled"] | None = None
 
 
 class CleanupReq(BaseModel):
@@ -182,7 +184,37 @@ async def lifespan(_: FastAPI):
         worker.join(timeout=3.0)
 
 
+def _compute_frontend_rev(frontend_dir: Path) -> str:
+    """Compute a short deterministic hash of frontend assets for cache-busting."""
+    h = hashlib.sha256()
+    if frontend_dir.is_dir():
+        for p in sorted(frontend_dir.rglob("*")):
+            if p.is_file():
+                st = p.stat()
+                rel = p.relative_to(frontend_dir).as_posix()
+                h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    return f"{APP_VERSION}-{h.hexdigest()[:8]}"
+
+
+FRONTEND_REV = _compute_frontend_rev(FRONTEND_DIR)
+FRONTEND_MOUNT = f"/v/{FRONTEND_REV}"
+
+
 app = FastAPI(title="PlayVault", version=APP_VERSION, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _cache_headers_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    path = request.url.path
+    if path.startswith(FRONTEND_MOUNT + "/"):
+        resp.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+    elif not path.startswith("/api/") and (
+        path in ("/", "/index.html", "/manifest.webmanifest", "/icon.svg")
+        or path.endswith((".html", ".js", ".css"))
+    ):
+        resp.headers.setdefault("Cache-Control", "no-cache, must-revalidate")
+    return resp
 
 
 @app.get("/api/health")
@@ -310,6 +342,7 @@ def status() -> dict:
     return {
         "configured": cfg["configured"],
         "auth_required": bool(ADMIN_PIN),
+        "ui_theme": settings.get("ui_theme", "ps-blue"),
         "capabilities": caps,
         "online": live["online"],
         "syncing": live["syncing"],
@@ -901,6 +934,7 @@ def _serialize_settings(settings: dict) -> dict:
         "sync_interval_sec": int(settings.get("sync_interval_sec", 1800)),
         "preferred_lang": settings.get("preferred_lang", "zh-Hans"),
         "ui_lang": settings.get("ui_lang", "auto"),
+        "ui_theme": settings.get("ui_theme", "ps-blue"),
     }
 
 
@@ -985,6 +1019,8 @@ def update_settings(body: SettingsReq, request: Request) -> dict:
         set_setting("preferred_lang", body.preferred_lang.strip())
     if body.ui_lang is not None:
         set_setting("ui_lang", body.ui_lang)
+    if body.ui_theme is not None:
+        set_setting("ui_theme", body.ui_theme)
     return {"ok": True, "settings": _serialize_settings(get_settings()), "eviction": evict_res}
 
 
@@ -1043,5 +1079,29 @@ def execute_ps5_cleanup(body: CleanupReq, request: Request) -> dict:
     return {"deleted": deleted, "freed_bytes": freed, "errors": errors}
 
 
+def _render_index_html() -> HTMLResponse:
+    idx = FRONTEND_DIR / "index.html"
+    if not idx.is_file():
+        raise HTTPException(404, "frontend missing")
+    html = idx.read_text(encoding="utf-8")
+    html = html.replace('href="/css/app.css"', f'href="{FRONTEND_MOUNT}/css/app.css"')
+    html = html.replace('src="/js/app.js"', f'src="{FRONTEND_MOUNT}/js/app.js"')
+    return HTMLResponse(
+        content=html,
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/")
+def serve_root() -> HTMLResponse:
+    return _render_index_html()
+
+
+@app.get("/index.html")
+def serve_index_html() -> HTMLResponse:
+    return _render_index_html()
+
+
 if FRONTEND_DIR.is_dir():
+    app.mount(FRONTEND_MOUNT, StaticFiles(directory=str(FRONTEND_DIR)), name="frontend_rev")
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

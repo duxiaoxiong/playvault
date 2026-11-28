@@ -141,6 +141,7 @@ _DEFAULT_SETTINGS = {
     "screenshot_max_width": "0",
     "active_uid": "",
     "ui_lang": "auto",
+    "ui_theme": "ps-blue",
 }
 
 
