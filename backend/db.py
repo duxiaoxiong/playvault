@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from ..config import (
+from .config import (
     DB_PATH,
     DEFAULT_PREFERRED_LANG,
     DEFAULT_SYNC_INTERVAL_SEC,
