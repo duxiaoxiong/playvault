@@ -1,0 +1,224 @@
+"""Media decoding (HDR JXR -> JPEG), ffmpeg poster thumbnails, and LRU cache eviction."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from io import BytesIO
+from pathlib import Path
+
+import imagecodecs
+import numpy as np
+from PIL import Image
+
+from .config import DATA_DIR
+from .db import db_session, get_int_setting
+
+_BT2020_TO_BT709 = np.array(
+    [
+        [1.6605, -0.5876, -0.0728],
+        [-0.1246, 1.1329, -0.0083],
+        [-0.0182, -0.1006, 1.1187],
+    ],
+    dtype=np.float32,
+)
+
+
+def _pq_to_linear(v: np.ndarray) -> np.ndarray:
+    """SMPTE ST 2084 EOTF: signal 0..1 -> linear 0..1 (10000 nits full scale)."""
+    m1, m2 = 0.1593017578125, 78.84375
+    c1, c2, c3 = 0.8359375, 18.8515625, 18.6875
+    v = np.clip(v, 0.0, 1.0) ** (1.0 / m2)
+    num = np.maximum(v - c1, 0.0)
+    den = np.maximum(c2 - c3 * v, 1e-6)
+    return (num / den) ** (1.0 / m1)
+
+
+def _tone_map(lin: np.ndarray, target_nits: float = 160.0, knee: float = 0.78) -> np.ndarray:
+    """Auto-expose HDR linear frame by p99 luminance and soft-clip highlights."""
+    nits = lin * 10000.0
+    lum = nits.mean(axis=2, keepdims=True)
+    p99 = float(np.percentile(lum, 99.0))
+    exposure = float(np.clip(target_nits / max(p99, 1.0), 0.08, 3.0))
+    x = nits * exposure / 203.0
+    y = np.where(x <= knee, x, knee + (1.0 - knee) * (1.0 - np.exp(-(x - knee) / (1.0 - knee))))
+    return np.clip(y, 0.0, 1.0)
+
+
+def _decode_to_rgb_u8(src_path: Path) -> np.ndarray:
+    suffix = src_path.suffix.lower()
+    if suffix == ".jxr":
+        arr = imagecodecs.jpegxr_decode(src_path.read_bytes())
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        if arr.shape[2] > 3:
+            arr = arr[:, :, :3]
+        if arr.dtype == np.uint16:
+            sig = arr.astype(np.float32) / 65535.0
+            lin = _tone_map(_pq_to_linear(sig))
+            lin = np.clip(lin @ _BT2020_TO_BT709.T, 0.0, 1.0)
+            return (lin ** (1.0 / 2.2) * 255.0 + 0.5).astype(np.uint8)
+        return np.clip(arr, 0, 255).astype(np.uint8)
+
+    with Image.open(src_path) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+
+def convert_screenshot(src_path: Path, full_dest: Path, thumb_dest: Path) -> tuple[int, int, int]:
+    """Decode PS5 screenshot (.jxr/.jpg/.png) and write full JPEG + 640px thumbnail."""
+    rgb = _decode_to_rgb_u8(src_path)
+    img = Image.fromarray(rgb, mode="RGB")
+    width, height = img.size
+
+    full_dest.parent.mkdir(parents=True, exist_ok=True)
+    thumb_dest.parent.mkdir(parents=True, exist_ok=True)
+
+    img.save(full_dest, format="JPEG", quality=90, subsampling=0, optimize=True)
+
+    thumb = img
+    if width > 640:
+        thumb_h = max(1, int(round(height * (640.0 / width))))
+        thumb = img.resize((640, thumb_h), Image.Resampling.LANCZOS)
+    thumb.save(thumb_dest, format="JPEG", quality=84, optimize=True)
+
+    return width, height, full_dest.stat().st_size
+
+
+def convert_hero_image(src_bytes: bytes, dest_path: Path, max_width: int = 1920) -> bool:
+    """Convert raw PS5 pic0/pic1 PNG bytes to fast web-sized JPEG hero artwork."""
+    try:
+        with Image.open(BytesIO(src_bytes)) as raw:
+            if raw.mode in ("RGBA", "LA", "P"):
+                rgba = raw.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (6, 9, 15, 255))
+                img = Image.alpha_composite(bg, rgba).convert("RGB")
+            else:
+                img = raw.convert("RGB")
+            if img.width > max_width:
+                new_h = max(1, int(round(img.height * (max_width / img.width))))
+                img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(dest_path, format="JPEG", quality=88, optimize=True)
+            return True
+    except Exception:
+        return False
+
+
+def process_video(video_path: Path, thumb_dest: Path) -> tuple[int, int, float]:
+    """Extract video dimensions/duration via ffprobe and generate a 640px poster JPEG."""
+    width = 0
+    height = 0
+    duration = 0.0
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if probe.returncode == 0 and probe.stdout:
+        try:
+            meta = json.loads(probe.stdout)
+            duration = float((meta.get("format") or {}).get("duration") or 0.0)
+            for s in meta.get("streams") or []:
+                if s.get("codec_type") == "video":
+                    width = int(s.get("width") or 0)
+                    height = int(s.get("height") or 0)
+                    if not duration and s.get("duration"):
+                        duration = float(s["duration"])
+                    break
+        except (ValueError, TypeError):
+            pass
+
+    thumb_dest.parent.mkdir(parents=True, exist_ok=True)
+    seek = "2" if duration == 0 or duration > 3.0 else "0"
+    for ss in (seek, "0") if seek != "0" else ("0",):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                ss,
+                "-i",
+                str(video_path),
+                "-vframes",
+                "1",
+                "-vf",
+                "scale=640:-2",
+                "-q:v",
+                "4",
+                str(thumb_dest),
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if thumb_dest.exists() and thumb_dest.stat().st_size > 0:
+            break
+
+    return width, height, round(duration, 2)
+
+
+def enforce_video_cache_limit() -> dict:
+    """Evict oldest un-favorited archived video files until total video cache <= configured MB limit."""
+    limit_mb = get_int_setting("video_cache_limit_mb", 10240)
+    limit_bytes = max(0, limit_mb) * 1024 * 1024
+
+    evicted_count = 0
+    freed_bytes = 0
+
+    with db_session(write=True) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, local_path, local_size, favorited,
+                   COALESCE(NULLIF(last_accessed_at, 0), captured_at, created_at) AS lru_ts
+            FROM media
+            WHERE kind = 'video' AND archived = 1 AND local_path IS NOT NULL AND local_path != ''
+            ORDER BY lru_ts ASC, captured_at ASC
+            """
+        ).fetchall()
+
+        total_bytes = 0
+        file_sizes: dict[str, int] = {}
+        for r in rows:
+            fp = DATA_DIR / r["local_path"]
+            sz = fp.stat().st_size if fp.exists() else int(r["local_size"] or 0)
+            file_sizes[r["id"]] = sz
+            total_bytes += sz
+
+        if total_bytes <= limit_bytes:
+            return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": total_bytes}
+
+        for r in rows:
+            if total_bytes <= limit_bytes:
+                break
+            if int(r["favorited"] or 0) == 1:
+                continue
+            fp = DATA_DIR / r["local_path"]
+            sz = file_sizes.get(r["id"], 0)
+            if fp.exists():
+                try:
+                    fp.unlink()
+                except OSError:
+                    continue
+            conn.execute(
+                "UPDATE media SET local_path = NULL, local_size = 0, archived = 0 WHERE id = ?",
+                (r["id"],),
+            )
+            total_bytes = max(0, total_bytes - sz)
+            evicted_count += 1
+            freed_bytes += sz
+
+    return {"evicted": evicted_count, "freed_bytes": freed_bytes, "remaining_bytes": total_bytes}

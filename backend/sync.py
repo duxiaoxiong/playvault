@@ -1,0 +1,816 @@
+"""Incremental background and manual sync orchestrator for PlayVault."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from .config import (
+    DATA_DIR,
+    GAMES_ASSETS_DIR,
+    PROFILE_ASSETS_DIR,
+    SCREENSHOTS_DIR,
+    THUMBS_DIR,
+    TROPHY_ASSETS_DIR,
+    VIDEOS_DIR,
+)
+from .db import db_session, finish_sync_run, get_int_setting, get_settings, start_sync_run
+from .media import convert_hero_image, convert_screenshot, enforce_video_cache_limit, process_video
+from .parsers.appdb import parse_appdb
+from .parsers.npbind import parse_npbind
+from .parsers.t2pd import parse_trophy_states
+from .parsers.trophy_level import game_progress_pct
+from .parsers.ucp import parse_ucp_and_extract_icons
+from .ps5_client import EngineError, PS5Client
+
+_TITLE_IN_PATH_RE = re.compile(r"/(PPSA\d{5}|CUSA\d{5})/")
+_NPWR_DIR_RE = re.compile(r"^NPWR\d{5}_\d{2}$")
+
+_sync_lock = threading.Lock()
+_live_lock = threading.Lock()
+_live_state: dict = {
+    "online": False,
+    "current_title": "",
+    "syncing": False,
+    "last_probe_at": 0,
+    "last_sync_at": 0,
+    "last_error": "",
+}
+
+
+def get_live_state() -> dict:
+    with _live_lock:
+        return dict(_live_state)
+
+
+def _set_live(**kwargs) -> None:
+    with _live_lock:
+        _live_state.update(kwargs)
+
+
+def _pick_localized_name(param_json: dict) -> str:
+    loc = param_json.get("localizedParameters")
+    if not isinstance(loc, dict):
+        return ""
+    default_lang = str(loc.get("defaultLanguage") or "")
+    for lang in ["zh-Hans", "zh-CN", "zh-Hant", "zh-TW", "en-US", default_lang]:
+        entry = loc.get(lang)
+        if isinstance(entry, dict) and entry.get("titleName"):
+            return str(entry["titleName"]).strip()
+    for val in loc.values():
+        if isinstance(val, dict) and val.get("titleName"):
+            return str(val["titleName"]).strip()
+    return ""
+
+
+def _extract_title_from_media_path(path: str) -> str:
+    m = _TITLE_IN_PATH_RE.search(path)
+    if m:
+        return m.group(1)
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 5:
+        return parts[4]
+    return ""
+
+
+def _media_id(ps5_path: str) -> str:
+    return hashlib.sha256(ps5_path.encode("utf-8")).hexdigest()[:16]
+
+
+def probe_console(client: PS5Client | None = None) -> dict:
+    """Quick 30s status check for PS5 online status and currently running game."""
+    own_client = client is None
+    cli = client or PS5Client()
+    try:
+        st = cli.probe_status()
+        now = int(time.time())
+        if not st:
+            _set_live(online=False, current_title="", last_probe_at=now)
+            return {"online": False, "current_title": ""}
+        current_title = ""
+        try:
+            act = cli.get_activity()
+            current_title = str(act.get("current_title") or "")
+        except EngineError:
+            pass
+        _set_live(online=True, current_title=current_title, last_probe_at=now)
+        return {"online": True, "current_title": current_title}
+    finally:
+        if own_client:
+            cli.close()
+
+
+def _sync_profile(cli: PS5Client, now: int) -> tuple[int | None, str]:
+    info = cli.get_profile_info()
+    uid = info.get("uid")
+    username = str(info.get("username") or "Player")
+    uid_hex = f"{int(uid):08x}" if uid is not None else ""
+    avatar_rel = ""
+
+    if uid is not None:
+        avatar_bytes = cli.get_avatar_bytes(int(uid))
+        avatar_file = PROFILE_ASSETS_DIR / f"{uid_hex}.png"
+        if avatar_bytes:
+            PROFILE_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+            avatar_file.write_bytes(avatar_bytes)
+            avatar_rel = f"profile/{uid_hex}.png"
+        elif avatar_file.exists():
+            avatar_rel = f"profile/{uid_hex}.png"
+
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO profile(uid, uid_hex, username, avatar_path, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    uid_hex = excluded.uid_hex,
+                    username = excluded.username,
+                    avatar_path = CASE WHEN excluded.avatar_path != '' THEN excluded.avatar_path ELSE profile.avatar_path END,
+                    updated_at = excluded.updated_at
+                """,
+                (int(uid), uid_hex, username, avatar_rel, now),
+            )
+    return (int(uid) if uid is not None else None), uid_hex
+
+
+def _sync_games_and_assets(
+    cli: PS5Client,
+    uid: int | None,
+    now: int,
+    summary: dict,
+) -> dict[str, str]:
+    installed_rows = cli.get_installed_apps()
+    installed_map: dict[str, str] = {}
+    for row in installed_rows:
+        tid = str(row.get("title_id") or "")
+        if tid.startswith(("PPSA", "CUSA")):
+            installed_map[tid] = str(row.get("title_name") or "").strip()
+
+    act_data = cli.get_activity()
+    current_title = str(act_data.get("current_title") or "")
+    _set_live(current_title=current_title)
+    activity_map: dict[str, dict] = {}
+    for row in act_data.get("titles") or []:
+        tid = str(row.get("title_id") or "")
+        if tid.startswith(("PPSA", "CUSA")):
+            activity_map[tid] = row
+
+    # Pull Sony app.db (+ optional WAL/SHM) via unsafe_read into an isolated temp folder
+    appdb_map: dict[str, dict] = {}
+    tmp_db_dir = DATA_DIR / "tmp_sync" / uuid.uuid4().hex[:10]
+    tmp_db_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        local_appdb = tmp_db_dir / "app.db"
+        cli.download_file("/system_data/priv/mms/app.db", local_appdb, unsafe_read=True, timeout_sec=60.0)
+        for ext in ("-wal", "-shm"):
+            try:
+                cli.download_file(
+                    f"/system_data/priv/mms/app.db{ext}",
+                    tmp_db_dir / f"app.db{ext}",
+                    unsafe_read=True,
+                    timeout_sec=15.0,
+                )
+            except EngineError:
+                pass
+        appdb_map = parse_appdb(local_appdb, uid=uid)
+    except Exception as exc:
+        summary["warnings"].append(f"app.db: {exc}")
+    finally:
+        shutil.rmtree(tmp_db_dir, ignore_errors=True)
+
+    all_tids = sorted(set(installed_map) | set(activity_map) | set(appdb_map))
+    with db_session() as conn:
+        existing_rows = {r["title_id"]: dict(r) for r in conn.execute("SELECT * FROM games").fetchall()}
+
+    npbind_by_title: dict[str, str] = {}
+    for tid in all_tids:
+        ex = existing_rows.get(tid) or {}
+        is_inst = 1 if tid in installed_map else 0
+        platform = "PS5" if tid.startswith("PPSA") else "PS4"
+        adb = appdb_map.get(tid) or {}
+        act = activity_map.get(tid) or {}
+
+        appdb_sec = int(adb.get("playtime_seconds") or 0)
+        appdb_last = int(adb.get("last_played_at") or 0)
+        helper_sec = int(act.get("total_seconds") or 0)
+        helper_launches = int(act.get("launches") or 0)
+        helper_last = int(act.get("last_seen_ts") or act.get("last_launch_ts") or 0)
+
+        name = ""
+        content_version = str(ex.get("content_version") or "")
+        if tid.startswith("PPSA") and (is_inst or not ex.get("name")):
+            raw_param = cli.read_preview(f"/user/appmeta/{tid}/param.json", max_bytes=262144)
+            if raw_param:
+                try:
+                    pj = json.loads(raw_param.decode("utf-8"))
+                    loc_name = _pick_localized_name(pj)
+                    if loc_name:
+                        name = loc_name
+                    ver = str(pj.get("contentVersion") or pj.get("masterVersion") or "")
+                    if ver:
+                        content_version = ver
+                except Exception:
+                    pass
+
+        for cand in (
+            name,
+            adb.get("name"),
+            installed_map.get(tid),
+            act.get("name"),
+            ex.get("name"),
+            tid,
+        ):
+            if cand and str(cand).strip():
+                name = str(cand).strip()
+                break
+
+        game_dir = GAMES_ASSETS_DIR / tid
+        icon_rel = str(ex.get("icon_path") or "")
+        if not icon_rel or not (DATA_DIR / icon_rel).exists():
+            icon_bytes = cli.get_app_icon(tid)
+            if icon_bytes:
+                game_dir.mkdir(parents=True, exist_ok=True)
+                (game_dir / "icon0.png").write_bytes(icon_bytes)
+                icon_rel = f"games/{tid}/icon0.png"
+
+        hero_rel = str(ex.get("hero_path") or "")
+        if not hero_rel or not (DATA_DIR / hero_rel).exists():
+            hero_candidates = (
+                [f"/user/appmeta/{tid}/pic0.png", f"/user/appmeta/{tid}/pic1.png"]
+                if tid.startswith("PPSA")
+                else [f"/user/appmeta/{tid}/pic1.png", f"/user/appmeta/{tid}/pic0.png"]
+            )
+            tmp_hero = DATA_DIR / "tmp_sync" / f"hero_{tid}_{uuid.uuid4().hex[:6]}.png"
+            for hsrc in hero_candidates:
+                try:
+                    cli.download_file(hsrc, tmp_hero, unsafe_read=False, timeout_sec=30.0)
+                    if convert_hero_image(tmp_hero.read_bytes(), game_dir / "hero.jpg"):
+                        hero_rel = f"games/{tid}/hero.jpg"
+                        break
+                except EngineError:
+                    continue
+                finally:
+                    tmp_hero.unlink(missing_ok=True)
+
+        trophy_set_id = str(ex.get("trophy_set_id") or "")
+        if not trophy_set_id and tid.startswith("PPSA"):
+            meta_dir = str(adb.get("metadata_dir") or "").strip()
+            npbind_paths = []
+            if meta_dir.startswith("/") and ".." not in meta_dir:
+                npbind_paths.append(f"{meta_dir}/trophy2/npbind.dat")
+            npbind_paths.append(f"/system_data/priv/appmeta/{tid}/trophy2/npbind.dat")
+            npbind_paths.append(f"/user/app/{tid}/sce_sys/trophy2/npbind.dat")
+            tmp_np = DATA_DIR / "tmp_sync" / f"np_{tid}_{uuid.uuid4().hex[:6]}.dat"
+            for npath in npbind_paths:
+                try:
+                    cli.download_file(
+                        npath,
+                        tmp_np,
+                        unsafe_read=npath.startswith("/system_data/"),
+                        timeout_sec=15.0,
+                    )
+                    parsed = parse_npbind(tmp_np.read_bytes())
+                    if parsed:
+                        trophy_set_id = parsed
+                        break
+                except EngineError:
+                    continue
+                finally:
+                    tmp_np.unlink(missing_ok=True)
+
+        if trophy_set_id:
+            npbind_by_title[tid] = trophy_set_id
+
+        merged_playtime = max(int(ex.get("playtime_seconds") or 0), appdb_sec, helper_sec)
+        merged_last = max(int(ex.get("last_played_at") or 0), appdb_last, helper_last)
+        first_seen = int(ex.get("first_seen_at") or 0) or now
+
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO games(
+                    title_id, name, platform, is_installed, is_game,
+                    appdb_seconds, appdb_last_played,
+                    helper_seconds, helper_launches, helper_last_seen,
+                    playtime_seconds, last_played_at, content_version,
+                    icon_path, hero_path, trophy_set_id, first_seen_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(title_id) DO UPDATE SET
+                    name = excluded.name,
+                    platform = excluded.platform,
+                    is_installed = excluded.is_installed,
+                    appdb_seconds = MAX(games.appdb_seconds, excluded.appdb_seconds),
+                    appdb_last_played = MAX(games.appdb_last_played, excluded.appdb_last_played),
+                    helper_seconds = MAX(games.helper_seconds, excluded.helper_seconds),
+                    helper_launches = MAX(games.helper_launches, excluded.helper_launches),
+                    helper_last_seen = MAX(games.helper_last_seen, excluded.helper_last_seen),
+                    playtime_seconds = MAX(games.playtime_seconds, excluded.playtime_seconds),
+                    last_played_at = MAX(games.last_played_at, excluded.last_played_at),
+                    content_version = CASE WHEN excluded.content_version != '' THEN excluded.content_version ELSE games.content_version END,
+                    icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE games.icon_path END,
+                    hero_path = CASE WHEN excluded.hero_path != '' THEN excluded.hero_path ELSE games.hero_path END,
+                    trophy_set_id = CASE WHEN excluded.trophy_set_id != '' THEN excluded.trophy_set_id ELSE games.trophy_set_id END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    tid,
+                    name,
+                    platform,
+                    is_inst,
+                    appdb_sec,
+                    appdb_last,
+                    helper_sec,
+                    helper_launches,
+                    helper_last,
+                    merged_playtime,
+                    merged_last,
+                    content_version,
+                    icon_rel,
+                    hero_rel,
+                    trophy_set_id,
+                    first_seen,
+                    now,
+                ),
+            )
+        summary["games_synced"] += 1
+
+    # Mark previously installed games no longer in installed_map as uninstalled (keep history!)
+    with db_session(write=True) as conn:
+        if installed_map:
+            placeholders = ",".join("?" for _ in installed_map)
+            conn.execute(
+                f"UPDATE games SET is_installed = 0 WHERE is_installed = 1 AND title_id NOT IN ({placeholders})",
+                list(installed_map.keys()),
+            )
+        else:
+            conn.execute("UPDATE games SET is_installed = 0 WHERE is_installed = 1")
+
+    return npbind_by_title
+
+
+def _sync_trophies(
+    cli: PS5Client,
+    uid_hex: str,
+    npbind_by_title: dict[str, str],
+    preferred_lang: str,
+    now: int,
+    summary: dict,
+) -> None:
+    if not uid_hex:
+        return
+    data_root = f"/user/home/{uid_hex}/trophy2/nobackup/data"
+    try:
+        np_dirs = cli.list_dir(data_root)
+    except EngineError as exc:
+        summary["warnings"].append(f"trophy dir list: {exc}")
+        return
+
+    title_for_set = {np_id: tid for tid, np_id in npbind_by_title.items()}
+    with db_session() as conn:
+        existing_sets = {r["np_comm_id"]: dict(r) for r in conn.execute("SELECT * FROM trophy_sets").fetchall()}
+        games_by_norm_name = {
+            str(r["name"]).strip().lower(): r["title_id"]
+            for r in conn.execute("SELECT title_id, name FROM games WHERE name != ''").fetchall()
+        }
+        for r in conn.execute("SELECT title_id, trophy_set_id FROM games WHERE trophy_set_id != ''").fetchall():
+            title_for_set.setdefault(r["trophy_set_id"], r["title_id"])
+
+    for entry in np_dirs:
+        np_id = str(entry.get("name") or "")
+        if entry.get("kind") != "dir" or not _NPWR_DIR_RE.match(np_id):
+            continue
+
+        conf_dir = f"/user/trophy2/nobackup/conf/{np_id}"
+        user_dir = f"{data_root}/{np_id}"
+        try:
+            conf_entries = {e["name"]: e for e in cli.list_dir(conf_dir)}
+            user_entries = {e["name"]: e for e in cli.list_dir(user_dir)}
+        except EngineError as exc:
+            summary["warnings"].append(f"trophy {np_id} stat: {exc}")
+            continue
+
+        ucp_meta = conf_entries.get("TROPHY.UCP")
+        dat_meta = user_entries.get("TRPTITLE.DAT")
+        if not ucp_meta or not dat_meta:
+            continue
+
+        ucp_mtime = int(ucp_meta.get("mtime") or 0)
+        ucp_size = int(ucp_meta.get("size") or 0)
+        dat_mtime = int(dat_meta.get("mtime") or 0)
+        dat_size = int(dat_meta.get("size") or 0)
+
+        ex_set = existing_sets.get(np_id)
+        ucp_changed = (
+            ex_set is None
+            or int(ex_set.get("ucp_mtime") or 0) != ucp_mtime
+            or int(ex_set.get("ucp_size") or 0) != ucp_size
+        )
+        dat_changed = (
+            ex_set is None
+            or int(ex_set.get("dat_mtime") or 0) != dat_mtime
+            or int(ex_set.get("dat_size") or 0) != dat_size
+        )
+
+        if not ucp_changed and not dat_changed:
+            # Ensure title_id link is updated if newly resolved
+            linked_tid = title_for_set.get(np_id) or str(ex_set.get("title_id") or "")
+            if not linked_tid and ex_set.get("name"):
+                linked_tid = games_by_norm_name.get(str(ex_set["name"]).strip().lower(), "")
+            if linked_tid and linked_tid != ex_set.get("title_id"):
+                with db_session(write=True) as conn:
+                    conn.execute("UPDATE trophy_sets SET title_id = ? WHERE np_comm_id = ?", (linked_tid, np_id))
+                    conn.execute(
+                        "UPDATE games SET trophy_set_id = ? WHERE title_id = ? AND trophy_set_id = ''",
+                        (np_id, linked_tid),
+                    )
+            continue
+
+        set_name = str((ex_set or {}).get("name") or np_id)
+        set_icon = str((ex_set or {}).get("icon_path") or "")
+
+        if ucp_changed:
+            tmp_ucp = DATA_DIR / "tmp_sync" / f"{np_id}_{uuid.uuid4().hex[:6]}.ucp"
+            try:
+                cli.download_file(f"{conf_dir}/TROPHY.UCP", tmp_ucp, unsafe_read=False, timeout_sec=120.0)
+                parsed_ucp = parse_ucp_and_extract_icons(
+                    tmp_ucp, np_id, TROPHY_ASSETS_DIR / np_id, preferred_lang=preferred_lang
+                )
+                set_name = parsed_ucp["name"]
+                set_icon = parsed_ucp["icon_path"]
+                with db_session(write=True) as conn:
+                    for t in parsed_ucp["trophies"]:
+                        conn.execute(
+                            """
+                            INSERT INTO trophies(np_comm_id, trophy_id, grade, hidden, name, detail, icon_path)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(np_comm_id, trophy_id) DO UPDATE SET
+                                grade = excluded.grade,
+                                hidden = excluded.hidden,
+                                name = excluded.name,
+                                detail = excluded.detail,
+                                icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophies.icon_path END
+                            """,
+                            (
+                                np_id,
+                                t["trophy_id"],
+                                t["grade"],
+                                1 if t["hidden"] else 0,
+                                t["name"],
+                                t["detail"],
+                                t["icon_path"],
+                            ),
+                        )
+            except Exception as exc:
+                summary["warnings"].append(f"UCP {np_id}: {exc}")
+                continue
+            finally:
+                tmp_ucp.unlink(missing_ok=True)
+
+        if dat_changed or ucp_changed:
+            raw_dat = cli.read_preview(f"{user_dir}/TRPTITLE.DAT", max_bytes=4 * 1024 * 1024)
+            if not raw_dat:
+                tmp_dat = DATA_DIR / "tmp_sync" / f"{np_id}_{uuid.uuid4().hex[:6]}.dat"
+                try:
+                    cli.download_file(f"{user_dir}/TRPTITLE.DAT", tmp_dat, unsafe_read=False, timeout_sec=30.0)
+                    raw_dat = tmp_dat.read_bytes()
+                finally:
+                    tmp_dat.unlink(missing_ok=True)
+            try:
+                states = parse_trophy_states(raw_dat)
+            except Exception as exc:
+                summary["warnings"].append(f"TRPTITLE {np_id}: {exc}")
+                continue
+
+            with db_session(write=True) as conn:
+                for st in states:
+                    conn.execute(
+                        "UPDATE trophies SET earned = ?, earned_at = ? WHERE np_comm_id = ? AND trophy_id = ?",
+                        (1 if st.earned else 0, st.earned_at, np_id, st.trophy_id),
+                    )
+                t_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT grade, earned, earned_at FROM trophies WHERE np_comm_id = ?", (np_id,)
+                    ).fetchall()
+                ]
+                counts = {
+                    g: {"earned": 0, "total": 0} for g in ("platinum", "gold", "silver", "bronze")
+                }
+                total_c = len(t_rows)
+                earned_c = 0
+                last_earned = 0
+                for tr in t_rows:
+                    if tr["earned"]:
+                        earned_c += 1
+                        last_earned = max(last_earned, int(tr["earned_at"] or 0))
+                    g = tr["grade"]
+                    if g in counts:
+                        counts[g]["total"] += 1
+                        if tr["earned"]:
+                            counts[g]["earned"] += 1
+
+                pct = game_progress_pct(t_rows)
+                linked_tid = title_for_set.get(np_id) or str((ex_set or {}).get("title_id") or "")
+                if not linked_tid:
+                    linked_tid = games_by_norm_name.get(set_name.strip().lower(), "")
+
+                conn.execute(
+                    """
+                    INSERT INTO trophy_sets(
+                        np_comm_id, title_id, name, icon_path,
+                        ucp_mtime, ucp_size, dat_mtime, dat_size,
+                        total_count, earned_count,
+                        platinum_earned, platinum_total,
+                        gold_earned, gold_total,
+                        silver_earned, silver_total,
+                        bronze_earned, bronze_total,
+                        progress_pct, last_earned_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(np_comm_id) DO UPDATE SET
+                        title_id = CASE WHEN excluded.title_id != '' THEN excluded.title_id ELSE trophy_sets.title_id END,
+                        name = excluded.name,
+                        icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophy_sets.icon_path END,
+                        ucp_mtime = excluded.ucp_mtime,
+                        ucp_size = excluded.ucp_size,
+                        dat_mtime = excluded.dat_mtime,
+                        dat_size = excluded.dat_size,
+                        total_count = excluded.total_count,
+                        earned_count = excluded.earned_count,
+                        platinum_earned = excluded.platinum_earned,
+                        platinum_total = excluded.platinum_total,
+                        gold_earned = excluded.gold_earned,
+                        gold_total = excluded.gold_total,
+                        silver_earned = excluded.silver_earned,
+                        silver_total = excluded.silver_total,
+                        bronze_earned = excluded.bronze_earned,
+                        bronze_total = excluded.bronze_total,
+                        progress_pct = excluded.progress_pct,
+                        last_earned_at = excluded.last_earned_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        np_id,
+                        linked_tid,
+                        set_name,
+                        set_icon,
+                        ucp_mtime,
+                        ucp_size,
+                        dat_mtime,
+                        dat_size,
+                        total_c,
+                        earned_c,
+                        counts["platinum"]["earned"],
+                        counts["platinum"]["total"],
+                        counts["gold"]["earned"],
+                        counts["gold"]["total"],
+                        counts["silver"]["earned"],
+                        counts["silver"]["total"],
+                        counts["bronze"]["earned"],
+                        counts["bronze"]["total"],
+                        pct,
+                        last_earned,
+                        now,
+                    ),
+                )
+                if linked_tid:
+                    conn.execute(
+                        "UPDATE games SET trophy_set_id = ? WHERE title_id = ? AND trophy_set_id = ''",
+                        (np_id, linked_tid),
+                    )
+        summary["trophies_synced"] += 1
+
+
+def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
+    remote_items: dict[str, dict] = {}
+    for kind, items in (
+        ("screenshot", cli.list_screenshots()),
+        ("video", cli.list_videos()),
+    ):
+        for it in items:
+            ps5_path = str(it.get("path") or "")
+            if not ps5_path:
+                continue
+            remote_items[ps5_path] = {
+                "id": _media_id(ps5_path),
+                "kind": kind,
+                "title_id": _extract_title_from_media_path(ps5_path),
+                "filename": Path(ps5_path).name,
+                "ps5_path": ps5_path,
+                "ps5_size": int(it.get("size") or 0),
+                "captured_at": int(it.get("mtime") or 0),
+            }
+
+    with db_session(write=True) as conn:
+        existing_by_path = {
+            r["ps5_path"]: dict(r) for r in conn.execute("SELECT * FROM media").fetchall()
+        }
+        # Mark items absent from PS5 as ps5_exists = 0 (never drop archived rows!)
+        for path, row in existing_by_path.items():
+            if path not in remote_items and int(row["ps5_exists"]) == 1:
+                conn.execute(
+                    "UPDATE media SET ps5_exists = 0, updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+        for path, item in remote_items.items():
+            ex = existing_by_path.get(path)
+            if ex is None:
+                conn.execute(
+                    """
+                    INSERT INTO media(
+                        id, kind, title_id, filename, ps5_path, ps5_exists, ps5_size,
+                        captured_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["id"],
+                        item["kind"],
+                        item["title_id"],
+                        item["filename"],
+                        path,
+                        item["ps5_size"],
+                        item["captured_at"],
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE media SET ps5_exists = 1, ps5_size = ?, title_id = ?, updated_at = ? WHERE id = ?",
+                    (item["ps5_size"], item["title_id"] or ex["title_id"], now, ex["id"]),
+                )
+
+        to_archive = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM media
+                WHERE ps5_exists = 1 AND deleted_from_nas = 0
+                  AND (archived = 0 OR local_path IS NULL OR thumb_path IS NULL)
+                ORDER BY captured_at DESC
+                """
+            ).fetchall()
+        ]
+
+    for row in to_archive:
+        mid = row["id"]
+        kind = row["kind"]
+        thumb_rel = f"media/thumbs/{mid}.jpg"
+        thumb_abs = DATA_DIR / thumb_rel
+
+        if kind == "screenshot":
+            full_rel = f"media/screenshots/{mid}.jpg"
+            full_abs = DATA_DIR / full_rel
+            if full_abs.exists() and thumb_abs.exists():
+                with db_session(write=True) as conn:
+                    conn.execute(
+                        "UPDATE media SET local_path = ?, thumb_path = ?, local_size = ?, archived = 1, updated_at = ? WHERE id = ?",
+                        (full_rel, thumb_rel, full_abs.stat().st_size, int(time.time()), mid),
+                    )
+                continue
+
+            tmp_raw = DATA_DIR / "tmp_sync" / f"{mid}{Path(row['filename']).suffix or '.jxr'}"
+            try:
+                cli.download_file(row["ps5_path"], tmp_raw, unsafe_read=False, timeout_sec=120.0)
+                w, h, sz = convert_screenshot(tmp_raw, full_abs, thumb_abs)
+                with db_session(write=True) as conn:
+                    conn.execute(
+                        """
+                        UPDATE media
+                        SET local_path = ?, thumb_path = ?, local_size = ?, width = ?, height = ?,
+                            archived = 1, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (full_rel, thumb_rel, sz, w, h, int(time.time()), mid),
+                    )
+                summary["screenshots_archived"] += 1
+            except Exception as exc:
+                summary["warnings"].append(f"screenshot {row['filename']}: {exc}")
+            finally:
+                tmp_raw.unlink(missing_ok=True)
+        else:
+            # Video: skip auto-re-download if it already has a thumb and was LRU-evicted
+            if row["thumb_path"] and (DATA_DIR / row["thumb_path"]).exists() and not row["local_path"]:
+                continue
+            vid_rel = f"media/videos/{mid}.mp4"
+            vid_abs = DATA_DIR / vid_rel
+            try:
+                if not vid_abs.exists() or vid_abs.stat().st_size == 0:
+                    cli.download_file(row["ps5_path"], vid_abs, unsafe_read=False, timeout_sec=300.0)
+                w, h, dur = process_video(vid_abs, thumb_abs)
+                sz = vid_abs.stat().st_size
+                with db_session(write=True) as conn:
+                    conn.execute(
+                        """
+                        UPDATE media
+                        SET local_path = ?, thumb_path = ?, local_size = ?, width = ?, height = ?,
+                            duration_sec = ?, archived = 1, last_accessed_at = COALESCE(NULLIF(last_accessed_at, 0), ?),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (vid_rel, thumb_rel, sz, w, h, dur, row["captured_at"], int(time.time()), mid),
+                    )
+                summary["videos_archived"] += 1
+            except Exception as exc:
+                summary["warnings"].append(f"video {row['filename']}: {exc}")
+
+    evict_res = enforce_video_cache_limit()
+    summary["videos_evicted"] = evict_res["evicted"]
+
+
+def run_sync(trigger: str = "auto") -> dict:
+    """Run an incremental sync cycle if PS5 is online and no sync is already running."""
+    if not _sync_lock.acquire(blocking=False):
+        return {"started": False, "reason": "sync_already_running"}
+
+    _set_live(syncing=True)
+    cli = PS5Client()
+    run_id = None
+    summary = {
+        "games_synced": 0,
+        "trophies_synced": 0,
+        "screenshots_archived": 0,
+        "videos_archived": 0,
+        "videos_evicted": 0,
+        "warnings": [],
+    }
+    try:
+        st = cli.probe_status()
+        now = int(time.time())
+        if not st:
+            _set_live(online=False, current_title="", last_probe_at=now)
+            return {"started": False, "reason": "console_offline"}
+
+        _set_live(online=True, last_probe_at=now)
+        run_id = start_sync_run(trigger)
+        settings = get_settings()
+        preferred_lang = settings.get("preferred_lang", "zh-Hans")
+
+        uid, uid_hex = _sync_profile(cli, now)
+        npbind_by_title = _sync_games_and_assets(cli, uid, now, summary)
+        _sync_trophies(cli, uid_hex, npbind_by_title, preferred_lang, now, summary)
+        _sync_media(cli, now, summary)
+
+        finish_sync_run(run_id, "ok", summary=summary)
+        _set_live(last_sync_at=int(time.time()), last_error="")
+        return {"started": True, "status": "ok", "summary": summary}
+    except Exception as exc:
+        err = str(exc)
+        _set_live(last_error=err)
+        if run_id is not None:
+            finish_sync_run(run_id, "error", summary=summary, error=err)
+        return {"started": True, "status": "error", "error": err, "summary": summary}
+    finally:
+        _set_live(syncing=False)
+        shutil.rmtree(DATA_DIR / "tmp_sync", ignore_errors=True)
+        cli.close()
+        _sync_lock.release()
+
+
+def fetch_video_on_demand(media_row: dict) -> Path:
+    """Re-download an evicted video from PS5 on demand when streaming is requested."""
+    ps5_path = media_row["ps5_path"]
+    mid = media_row["id"]
+    vid_rel = f"media/videos/{mid}.mp4"
+    vid_abs = DATA_DIR / vid_rel
+    thumb_rel = f"media/thumbs/{mid}.jpg"
+    thumb_abs = DATA_DIR / thumb_rel
+
+    cli = PS5Client()
+    try:
+        if not cli.probe_status():
+            raise EngineError("PS5 当前离线，该录像已从 NAS 缓存淘汰，待主机开机后可重新查看")
+        cli.download_file(ps5_path, vid_abs, unsafe_read=False, timeout_sec=300.0)
+        w, h, dur = process_video(vid_abs, thumb_abs)
+        sz = vid_abs.stat().st_size
+        now = int(time.time())
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE media
+                SET local_path = ?, thumb_path = ?, local_size = ?, width = ?, height = ?,
+                    duration_sec = ?, archived = 1, last_accessed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (vid_rel, thumb_rel, sz, w, h, dur, now, now, mid),
+            )
+        return vid_abs
+    finally:
+        cli.close()
+
+
+def background_loop(stop_event: threading.Event) -> None:
+    """Poll console online state every 30s and trigger incremental sync on cadence."""
+    run_sync(trigger="startup")
+    last_full_sync = time.time()
+    while not stop_event.wait(30.0):
+        probe = probe_console()
+        interval = max(60, get_int_setting("sync_interval_sec", 180))
+        if probe["online"] and (time.time() - last_full_sync >= interval):
+            run_sync(trigger="auto")
+            last_full_sync = time.time()
