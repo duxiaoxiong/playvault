@@ -25,7 +25,13 @@ from .config import (
     VIDEOS_DIR,
 )
 from .db import db_session, finish_sync_run, get_int_setting, get_settings, set_setting, start_sync_run
-from .media import convert_hero_image, convert_screenshot, enforce_video_cache_limit, process_video
+from .media import (
+    convert_hero_image,
+    convert_screenshot,
+    enforce_video_cache_limit,
+    process_video,
+    repair_archived_videos,
+)
 from .parsers.appdb import parse_appdb
 from .parsers.npbind import parse_npbind
 from .parsers.t2pd import parse_trophy_states
@@ -927,6 +933,10 @@ def fetch_video_on_demand(media_row: dict) -> Path:
 
 def background_loop(stop_event: threading.Event) -> None:
     """Poll console online/playing state; trigger sync on online, game exit, or fallback cadence."""
+    try:
+        repair_archived_videos()
+    except Exception:
+        pass
     run_sync(trigger="startup")
     last_full_sync = time.time()
     live = get_live_state()

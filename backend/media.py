@@ -104,11 +104,12 @@ def convert_hero_image(src_bytes: bytes, dest_path: Path, max_width: int = 1920)
         return False
 
 
-def process_video(video_path: Path, thumb_dest: Path) -> tuple[int, int, float]:
-    """Extract video dimensions/duration via ffprobe and generate a 640px poster JPEG."""
+def probe_video_meta(video_path: Path) -> tuple[int, int, float, float]:
+    """Return (width, height, duration_sec, start_time_sec) via ffprobe."""
     width = 0
     height = 0
     duration = 0.0
+    start_time = 0.0
 
     probe = subprocess.run(
         [
@@ -129,16 +130,75 @@ def process_video(video_path: Path, thumb_dest: Path) -> tuple[int, int, float]:
     if probe.returncode == 0 and probe.stdout:
         try:
             meta = json.loads(probe.stdout)
-            duration = float((meta.get("format") or {}).get("duration") or 0.0)
+            fmt = meta.get("format") or {}
+            duration = float(fmt.get("duration") or 0.0)
+            start_time = float(fmt.get("start_time") or 0.0)
             for s in meta.get("streams") or []:
                 if s.get("codec_type") == "video":
                     width = int(s.get("width") or 0)
                     height = int(s.get("height") or 0)
                     if not duration and s.get("duration"):
                         duration = float(s["duration"])
+                    if abs(start_time) <= 1.0 and s.get("start_time"):
+                        start_time = float(s["start_time"])
                     break
         except (ValueError, TypeError):
             pass
+    return width, height, duration, start_time
+
+
+def normalize_video_timestamps(video_path: Path) -> bool:
+    """Losslessly reset PS5 ring-buffer video timestamps to start near 0s if offset > 1s."""
+    _, _, _, start_time = probe_video_meta(video_path)
+    if abs(start_time) <= 1.0:
+        return False
+
+    suffix = video_path.suffix.lower()
+    tmp = video_path.with_name(f"{video_path.stem}.fix{video_path.suffix}")
+    if suffix in (".webm", ".mkv"):
+        extra = ["-cues_to_front", "1"]
+    else:
+        extra = ["-movflags", "+faststart"]
+
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(video_path),
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                *extra,
+                str(tmp),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            _, _, _, new_start = probe_video_meta(tmp)
+            if abs(new_start) <= 1.0:
+                tmp.replace(video_path)
+                return True
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def process_video(video_path: Path, thumb_dest: Path) -> tuple[int, int, float]:
+    """Normalize ring-buffer timestamps, probe metadata, and extract a 640px poster JPEG."""
+    normalize_video_timestamps(video_path)
+    width, height, duration, _ = probe_video_meta(video_path)
 
     thumb_dest.parent.mkdir(parents=True, exist_ok=True)
     seek = "2" if duration == 0 or duration > 3.0 else "0"
@@ -169,6 +229,32 @@ def process_video(video_path: Path, thumb_dest: Path) -> tuple[int, int, float]:
             break
 
     return width, height, round(duration, 2)
+
+
+def repair_archived_videos() -> int:
+    """One-pass in-place repair for previously archived videos with non-zero start timestamps."""
+    repaired = 0
+    with db_session() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, local_path FROM media WHERE kind = 'video' AND archived = 1 AND local_path IS NOT NULL AND local_path != ''"
+            ).fetchall()
+        ]
+    for r in rows:
+        fp = DATA_DIR / r["local_path"]
+        if not fp.is_file():
+            continue
+        if normalize_video_timestamps(fp):
+            w, h, dur, _ = probe_video_meta(fp)
+            sz = fp.stat().st_size
+            with db_session(write=True) as conn:
+                conn.execute(
+                    "UPDATE media SET local_size = ?, width = ?, height = ?, duration_sec = ? WHERE id = ?",
+                    (sz, w, h, round(dur, 2), r["id"]),
+                )
+            repaired += 1
+    return repaired
 
 
 def enforce_video_cache_limit() -> dict:
