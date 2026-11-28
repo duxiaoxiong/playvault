@@ -233,6 +233,7 @@ def list_games() -> dict:
         ]
         tsets = {r["np_comm_id"]: dict(r) for r in conn.execute("SELECT * FROM trophy_sets").fetchall()}
         tsets_by_tid = {s["title_id"]: s for s in tsets.values() if s["title_id"]}
+        tsets_by_name = {str(s["name"]).strip().lower(): s for s in tsets.values() if s["name"]}
         media_rows = [
             dict(r)
             for r in conn.execute(
@@ -257,7 +258,7 @@ def list_games() -> dict:
     items = []
     for g in games:
         tid = g["title_id"]
-        tset = tsets.get(g["trophy_set_id"]) or tsets_by_tid.get(tid)
+        tset = tsets.get(g["trophy_set_id"]) or tsets_by_tid.get(tid) or tsets_by_name.get(str(g["name"]).strip().lower())
         items.append(_serialize_game(g, tset, stats_by_tid.get(tid), media_by_tid.get(tid, [])))
 
     return {

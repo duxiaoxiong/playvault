@@ -70,7 +70,7 @@ export async function openStorageDrawer({ onChanged } = {}) {
           <div class="drawer-card">
             <div style="font-size:14px;font-weight:700">录像半自动缓存上限</div>
             <div style="font-size:12px;color:var(--text-dim);line-height:1.5">
-              超额时自动清理最旧且未收藏的本地 MP4（缩略图与记录永久保留）；已收藏录像永不清理。
+              超额时自动清理最旧且未收藏的本地录像文件（缩略图与记录永久保留）；已收藏录像永不清理。
             </div>
             <div class="filter-pills">
               ${CACHE_PRESETS_MB.map(
