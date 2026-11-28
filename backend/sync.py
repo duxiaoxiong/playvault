@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import re
@@ -12,15 +13,18 @@ import uuid
 from pathlib import Path
 
 from .config import (
+    ASSETS_DIR,
     DATA_DIR,
+    DEFAULT_SYNC_INTERVAL_SEC,
     GAMES_ASSETS_DIR,
     PROFILE_ASSETS_DIR,
     SCREENSHOTS_DIR,
+    STATUS_POLL_SEC,
     THUMBS_DIR,
     TROPHY_ASSETS_DIR,
     VIDEOS_DIR,
 )
-from .db import db_session, finish_sync_run, get_int_setting, get_settings, start_sync_run
+from .db import db_session, finish_sync_run, get_int_setting, get_settings, set_setting, start_sync_run
 from .media import convert_hero_image, convert_screenshot, enforce_video_cache_limit, process_video
 from .parsers.appdb import parse_appdb
 from .parsers.npbind import parse_npbind
@@ -161,32 +165,59 @@ def _sync_games_and_assets(
         if tid.startswith(("PPSA", "CUSA")):
             activity_map[tid] = row
 
-    # Pull Sony app.db (+ optional WAL/SHM) via unsafe_read into an isolated temp folder
-    appdb_map: dict[str, dict] = {}
-    tmp_db_dir = DATA_DIR / "tmp_sync" / uuid.uuid4().hex[:10]
-    tmp_db_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        local_appdb = tmp_db_dir / "app.db"
-        cli.download_file("/system_data/priv/mms/app.db", local_appdb, unsafe_read=True, timeout_sec=60.0)
-        for ext in ("-wal", "-shm"):
-            try:
-                cli.download_file(
-                    f"/system_data/priv/mms/app.db{ext}",
-                    tmp_db_dir / f"app.db{ext}",
-                    unsafe_read=True,
-                    timeout_sec=15.0,
-                )
-            except EngineError:
-                pass
-        appdb_map = parse_appdb(local_appdb, uid=uid)
-    except Exception as exc:
-        summary["warnings"].append(f"app.db: {exc}")
-    finally:
-        shutil.rmtree(tmp_db_dir, ignore_errors=True)
-
-    all_tids = sorted(set(installed_map) | set(activity_map) | set(appdb_map))
     with db_session() as conn:
         existing_rows = {r["title_id"]: dict(r) for r in conn.execute("SELECT * FROM games").fetchall()}
+
+    # Check app.db mtime/size first to avoid re-downloading when nothing changed
+    appdb_map: dict[str, dict] = {}
+    mms_entries: dict[str, dict] = {}
+    appdb_sig = ""
+    try:
+        mms_entries = {e["name"]: e for e in cli.list_dir("/system_data/priv/mms")}
+        db_e = mms_entries.get("app.db")
+        if db_e:
+            wal_e = mms_entries.get("app.db-wal")
+            shm_e = mms_entries.get("app.db-shm")
+            appdb_sig = (
+                f"{db_e.get('mtime', 0)}:{db_e.get('size', 0)}:"
+                f"{wal_e.get('mtime', 0) if wal_e else 0}:{wal_e.get('size', 0) if wal_e else 0}:"
+                f"{shm_e.get('mtime', 0) if shm_e else 0}"
+            )
+    except EngineError:
+        mms_entries = {}
+
+    prev_sig = get_settings().get("appdb_sig", "")
+    if appdb_sig and appdb_sig == prev_sig and existing_rows:
+        summary["appdb_pulled"] = False
+    else:
+        tmp_db_dir = DATA_DIR / "tmp_sync" / uuid.uuid4().hex[:10]
+        tmp_db_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            local_appdb = tmp_db_dir / "app.db"
+            cli.download_file("/system_data/priv/mms/app.db", local_appdb, unsafe_read=True, timeout_sec=60.0)
+            for ext in ("-wal", "-shm"):
+                entry = mms_entries.get(f"app.db{ext}")
+                if entry is None and mms_entries:
+                    continue
+                try:
+                    cli.download_file(
+                        f"/system_data/priv/mms/app.db{ext}",
+                        tmp_db_dir / f"app.db{ext}",
+                        unsafe_read=True,
+                        timeout_sec=15.0,
+                    )
+                except EngineError:
+                    pass
+            appdb_map = parse_appdb(local_appdb, uid=uid)
+            summary["appdb_pulled"] = True
+            if appdb_sig:
+                set_setting("appdb_sig", appdb_sig)
+        except Exception as exc:
+            summary["warnings"].append(f"app.db: {exc}")
+        finally:
+            shutil.rmtree(tmp_db_dir, ignore_errors=True)
+
+    all_tids = sorted(set(installed_map) | set(activity_map) | set(appdb_map))
 
     npbind_by_title: dict[str, str] = {}
     for tid in all_tids:
@@ -196,15 +227,15 @@ def _sync_games_and_assets(
         adb = appdb_map.get(tid) or {}
         act = activity_map.get(tid) or {}
 
-        appdb_sec = int(adb.get("playtime_seconds") or 0)
-        appdb_last = int(adb.get("last_played_at") or 0)
+        appdb_sec = int(adb["playtime_seconds"]) if adb else int(ex.get("appdb_seconds") or 0)
+        appdb_last = int(adb["last_played_at"]) if adb else int(ex.get("appdb_last_played") or 0)
         helper_sec = int(act.get("total_seconds") or 0)
         helper_launches = int(act.get("launches") or 0)
         helper_last = int(act.get("last_seen_ts") or act.get("last_launch_ts") or 0)
 
         name = ""
         content_version = str(ex.get("content_version") or "")
-        if tid.startswith("PPSA") and (is_inst or not ex.get("name")):
+        if is_inst and tid.startswith("PPSA") and (not content_version or not ex.get("name")):
             raw_param = cli.read_preview(f"/user/appmeta/{tid}/param.json", max_bytes=262144)
             if raw_param:
                 try:
@@ -233,7 +264,7 @@ def _sync_games_and_assets(
 
         game_dir = GAMES_ASSETS_DIR / tid
         icon_rel = str(ex.get("icon_path") or "")
-        if not icon_rel or not (DATA_DIR / icon_rel).exists():
+        if is_inst and (not icon_rel or not (ASSETS_DIR / icon_rel).exists()):
             icon_bytes = cli.get_app_icon(tid)
             if icon_bytes:
                 game_dir.mkdir(parents=True, exist_ok=True)
@@ -241,7 +272,7 @@ def _sync_games_and_assets(
                 icon_rel = f"games/{tid}/icon0.png"
 
         hero_rel = str(ex.get("hero_path") or "")
-        if not hero_rel or not (DATA_DIR / hero_rel).exists():
+        if is_inst and (not hero_rel or not (ASSETS_DIR / hero_rel).exists()):
             hero_candidates = (
                 [f"/user/appmeta/{tid}/pic0.png", f"/user/appmeta/{tid}/pic1.png"]
                 if tid.startswith("PPSA")
@@ -260,7 +291,7 @@ def _sync_games_and_assets(
                     tmp_hero.unlink(missing_ok=True)
 
         trophy_set_id = str(ex.get("trophy_set_id") or "")
-        if not trophy_set_id and tid.startswith("PPSA"):
+        if is_inst and not trophy_set_id and tid.startswith("PPSA"):
             meta_dir = str(adb.get("metadata_dir") or "").strip()
             npbind_paths = []
             if meta_dir.startswith("/") and ".." not in meta_dir:
@@ -808,6 +839,7 @@ def run_sync(trigger: str = "auto") -> dict:
     run_id = None
     summary = {
         "games_synced": 0,
+        "appdb_pulled": False,
         "trophies_synced": 0,
         "screenshots_archived": 0,
         "videos_archived": 0,
@@ -844,6 +876,8 @@ def run_sync(trigger: str = "auto") -> dict:
         _set_live(syncing=False)
         shutil.rmtree(DATA_DIR / "tmp_sync", ignore_errors=True)
         cli.close()
+        if summary["screenshots_archived"] or summary["videos_archived"] or summary["trophies_synced"]:
+            gc.collect()
         _sync_lock.release()
 
 
@@ -883,12 +917,34 @@ def fetch_video_on_demand(media_row: dict) -> Path:
 
 
 def background_loop(stop_event: threading.Event) -> None:
-    """Poll console online state every 30s and trigger incremental sync on cadence."""
+    """Poll console online/playing state; trigger sync on online, game exit, or fallback cadence."""
     run_sync(trigger="startup")
     last_full_sync = time.time()
-    while not stop_event.wait(30.0):
+    live = get_live_state()
+    prev_online = bool(live["online"])
+    prev_title = str(live["current_title"] or "")
+
+    while not stop_event.wait(float(STATUS_POLL_SEC)):
         probe = probe_console()
-        interval = max(60, get_int_setting("sync_interval_sec", 180))
-        if probe["online"] and (time.time() - last_full_sync >= interval):
-            run_sync(trigger="auto")
+        cur_online = bool(probe["online"])
+        cur_title = str(probe["current_title"] or "")
+
+        trigger = ""
+        if not prev_online and cur_online:
+            trigger = "online"
+        elif cur_online and prev_title and cur_title != prev_title:
+            if stop_event.wait(3.0):
+                break
+            trigger = "game_exit"
+        else:
+            interval = get_int_setting("sync_interval_sec", DEFAULT_SYNC_INTERVAL_SEC)
+            latest_sync = max(last_full_sync, float(get_live_state().get("last_sync_at") or 0))
+            if interval > 0 and cur_online and (time.time() - latest_sync >= interval):
+                trigger = "auto"
+
+        prev_online = cur_online
+        prev_title = cur_title
+
+        if trigger:
+            run_sync(trigger=trigger)
             last_full_sync = time.time()

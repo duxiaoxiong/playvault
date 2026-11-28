@@ -763,7 +763,7 @@ def get_storage() -> dict:
         },
         "settings": {
             "video_cache_limit_mb": int(settings.get("video_cache_limit_mb", 10240)),
-            "sync_interval_sec": int(settings.get("sync_interval_sec", 180)),
+            "sync_interval_sec": int(settings.get("sync_interval_sec", 1800)),
             "preferred_lang": settings.get("preferred_lang", "zh-Hans"),
         },
         "sync_runs": runs,
@@ -779,8 +779,8 @@ def update_settings(body: SettingsReq) -> dict:
         set_setting("video_cache_limit_mb", body.video_cache_limit_mb)
         evict_res = enforce_video_cache_limit()
     if body.sync_interval_sec is not None:
-        if body.sync_interval_sec < 60:
-            raise HTTPException(400, "同步周期至少为 60 秒")
+        if body.sync_interval_sec != 0 and body.sync_interval_sec < 300:
+            raise HTTPException(400, "同步周期须为 0（仅事件/手动）或至少 300 秒")
         set_setting("sync_interval_sec", body.sync_interval_sec)
     if body.preferred_lang is not None and body.preferred_lang.strip():
         set_setting("preferred_lang", body.preferred_lang.strip())

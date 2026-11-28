@@ -11,6 +11,13 @@ const CACHE_PRESETS_MB = [
   { mb: 51200, label: "50 GB" },
 ];
 
+const SYNC_PRESETS_SEC = [
+  { sec: 900, label: "15 分钟" },
+  { sec: 1800, label: "30 分钟" },
+  { sec: 3600, label: "1 小时" },
+  { sec: 0, label: "仅事件/手动" },
+];
+
 export async function openStorageDrawer({ onChanged } = {}) {
   const root = document.getElementById("drawer-root");
   if (!root) return;
@@ -36,6 +43,7 @@ export async function openStorageDrawer({ onChanged } = {}) {
     const vidPct = Math.round((nas.videos_bytes / total) * 100);
     const assetPct = Math.max(0, 100 - ssPct - vidPct);
     const limitMb = data.settings.video_cache_limit_mb;
+    const syncSec = data.settings.sync_interval_sec;
 
     root.innerHTML = `
       <div class="drawer-backdrop" id="drawer-backdrop">
@@ -113,6 +121,18 @@ export async function openStorageDrawer({ onChanged } = {}) {
           </div>
 
           <div class="drawer-card">
+            <div style="font-size:14px;font-weight:700">自动同步策略</div>
+            <div style="font-size:12px;color:var(--text-dim);line-height:1.5">
+              PS5 刚开机上线或退出游戏时自动同步一次；平时按所选周期低频兜底，无变动时零文件下载。
+            </div>
+            <div class="filter-pills">
+              ${SYNC_PRESETS_SEC.map(
+                (p) => `<button class="filter-pill ${syncSec === p.sec ? "active" : ""}" data-sync-sec="${p.sec}">${p.label}</button>`
+              ).join("")}
+            </div>
+          </div>
+
+          <div class="drawer-card">
             <div style="display:flex;align-items:center;justify-content:space-between">
               <strong style="font-size:14px">最近同步记录</strong>
               <button class="btn-glass" id="drawer-sync-now" style="padding:6px 12px;font-size:12px" ${data.syncing ? "disabled" : ""}>
@@ -153,6 +173,20 @@ export async function openStorageDrawer({ onChanged } = {}) {
           const res = await api.updateSettings({ video_cache_limit_mb: mb });
           const ev = res.eviction?.evicted || 0;
           showToast(ev > 0 ? `上限已更新，并清理了 ${ev} 段旧缓存` : "视频缓存上限已更新");
+          await load();
+          onChanged?.();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    root.querySelectorAll("[data-sync-sec]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sec = Number(btn.dataset.syncSec);
+        try {
+          await api.updateSettings({ sync_interval_sec: sec });
+          showToast("自动同步策略已更新");
           await load();
           onChanged?.();
         } catch (err) {

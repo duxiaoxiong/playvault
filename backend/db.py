@@ -177,6 +177,20 @@ def init_db() -> None:
             conn.execute("ALTER TABLE trophy_sets ADD COLUMN alt_names TEXT NOT NULL DEFAULT ''")
         for k, v in _DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
+        # One-time migration from legacy 180s default to 1800s (30m)
+        migrated = conn.execute(
+            "SELECT value FROM settings WHERE key = 'sync_interval_migrated_v2'"
+        ).fetchone()
+        if not migrated:
+            cur_int = conn.execute("SELECT value FROM settings WHERE key = 'sync_interval_sec'").fetchone()
+            if cur_int and str(cur_int["value"]) == "180":
+                conn.execute(
+                    "UPDATE settings SET value = ? WHERE key = 'sync_interval_sec'",
+                    (str(DEFAULT_SYNC_INTERVAL_SEC),),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('sync_interval_migrated_v2', '1')"
+            )
 
 
 def get_settings() -> dict[str, str]:
