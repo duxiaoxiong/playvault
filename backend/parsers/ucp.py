@@ -153,6 +153,18 @@ def parse_ucp_and_extract_icons(
 
     metadata = (meta_json or {}).get("metadata") or {}
     set_name = str((metadata.get("titleMetadata") or {}).get("name") or "").strip() or np_comm_id
+    alt_names: list[str] = []
+    for lang_name in archive.entries:
+        if lang_name.startswith("tropmeta_") and lang_name.endswith(".json"):
+            raw_alt = archive.read_entry(lang_name)
+            if raw_alt:
+                try:
+                    alt_meta = json.loads(raw_alt.decode("utf-8")).get("metadata") or {}
+                    nm = str((alt_meta.get("titleMetadata") or {}).get("name") or "").strip()
+                    if nm and nm not in alt_names:
+                        alt_names.append(nm)
+                except Exception:
+                    pass
     meta_by_id: dict[int, tuple[str, str]] = {}
     for item in metadata.get("trophyMetadata") or []:
         try:
@@ -210,6 +222,7 @@ def parse_ucp_and_extract_icons(
     return {
         "np_comm_id": np_comm_id,
         "name": set_name,
+        "alt_names": alt_names,
         "icon_path": set_icon_rel,
         "trophies": trophies,
     }

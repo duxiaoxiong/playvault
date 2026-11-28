@@ -183,3 +183,32 @@ class PS5Client:
             {"addr": self.console_addr, "path": ps5_path},
             timeout=25.0,
         )
+
+    def lookup_title_name(self, title_id: str) -> str:
+        """Resolve an uninstalled title_id name via ps5upload roster, then public patches API."""
+        try:
+            data = self._get_json(f"/api/games/{urllib.parse.quote(title_id)}", timeout=6.0)
+            raw = str(data.get("title") or "").strip()
+            if raw and raw.upper() != title_id.upper():
+                return raw.split("-2468c.com")[0].strip()
+        except Exception:
+            pass
+
+        api_root = (
+            "https://prosperopatches.com/api/internal/search?term="
+            if title_id.startswith("PPSA")
+            else "https://orbispatches.com/api/internal/search?term="
+        )
+        try:
+            r = httpx.get(
+                api_root + urllib.parse.quote(title_id),
+                headers={"User-Agent": "PlayVault/1.0"},
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                results = (r.json() or {}).get("results") or []
+                if results and results[0].get("name"):
+                    return str(results[0]["name"]).strip()
+        except Exception:
+            pass
+        return ""

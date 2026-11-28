@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS trophy_sets (
     np_comm_id TEXT PRIMARY KEY,
     title_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL DEFAULT '',
+    alt_names TEXT NOT NULL DEFAULT '',
     icon_path TEXT NOT NULL DEFAULT '',
     ucp_mtime INTEGER NOT NULL DEFAULT 0,
     ucp_size INTEGER NOT NULL DEFAULT 0,
@@ -171,6 +172,9 @@ def init_db() -> None:
     """Create tables and seed default settings."""
     with db_session(write=True) as conn:
         conn.executescript(_SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(trophy_sets)").fetchall()}
+        if "alt_names" not in cols:
+            conn.execute("ALTER TABLE trophy_sets ADD COLUMN alt_names TEXT NOT NULL DEFAULT ''")
         for k, v in _DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
 

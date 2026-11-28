@@ -224,11 +224,12 @@ def _sync_games_and_assets(
             installed_map.get(tid),
             act.get("name"),
             ex.get("name"),
-            tid,
         ):
-            if cand and str(cand).strip():
+            if cand and str(cand).strip() and str(cand).strip().upper() != tid.upper():
                 name = str(cand).strip()
                 break
+        if not name or name.upper() == tid.upper():
+            name = cli.lookup_title_name(tid) or tid
 
         game_dir = GAMES_ASSETS_DIR / tid
         icon_rel = str(ex.get("icon_path") or "")
@@ -410,6 +411,7 @@ def _sync_trophies(
             ex_set is None
             or int(ex_set.get("ucp_mtime") or 0) != ucp_mtime
             or int(ex_set.get("ucp_size") or 0) != ucp_size
+            or (not ex_set.get("title_id") and not ex_set.get("alt_names"))
         )
         dat_changed = (
             ex_set is None
@@ -420,8 +422,16 @@ def _sync_trophies(
         if not ucp_changed and not dat_changed:
             # Ensure title_id link is updated if newly resolved
             linked_tid = title_for_set.get(np_id) or str(ex_set.get("title_id") or "")
-            if not linked_tid and ex_set.get("name"):
-                linked_tid = games_by_norm_name.get(str(ex_set["name"]).strip().lower(), "")
+            if not linked_tid:
+                candidates = [str(ex_set.get("name") or "")]
+                try:
+                    candidates.extend(json.loads(ex_set.get("alt_names") or "[]"))
+                except json.JSONDecodeError:
+                    pass
+                for cand_nm in candidates:
+                    linked_tid = games_by_norm_name.get(cand_nm.strip().lower(), "")
+                    if linked_tid:
+                        break
             if linked_tid and linked_tid != ex_set.get("title_id"):
                 with db_session(write=True) as conn:
                     conn.execute("UPDATE trophy_sets SET title_id = ? WHERE np_comm_id = ?", (linked_tid, np_id))
@@ -433,6 +443,12 @@ def _sync_trophies(
 
         set_name = str((ex_set or {}).get("name") or np_id)
         set_icon = str((ex_set or {}).get("icon_path") or "")
+        alt_names: list[str] = []
+        if ex_set and ex_set.get("alt_names"):
+            try:
+                alt_names = json.loads(ex_set["alt_names"])
+            except json.JSONDecodeError:
+                alt_names = []
 
         if ucp_changed:
             tmp_ucp = DATA_DIR / "tmp_sync" / f"{np_id}_{uuid.uuid4().hex[:6]}.ucp"
@@ -442,6 +458,7 @@ def _sync_trophies(
                     tmp_ucp, np_id, TROPHY_ASSETS_DIR / np_id, preferred_lang=preferred_lang
                 )
                 set_name = parsed_ucp["name"]
+                alt_names = parsed_ucp.get("alt_names") or []
                 set_icon = parsed_ucp["icon_path"]
                 with db_session(write=True) as conn:
                     for t in parsed_ucp["trophies"]:
@@ -518,12 +535,15 @@ def _sync_trophies(
                 pct = game_progress_pct(t_rows)
                 linked_tid = title_for_set.get(np_id) or str((ex_set or {}).get("title_id") or "")
                 if not linked_tid:
-                    linked_tid = games_by_norm_name.get(set_name.strip().lower(), "")
+                    for cand_nm in [set_name, *alt_names]:
+                        linked_tid = games_by_norm_name.get(cand_nm.strip().lower(), "")
+                        if linked_tid:
+                            break
 
                 conn.execute(
                     """
                     INSERT INTO trophy_sets(
-                        np_comm_id, title_id, name, icon_path,
+                        np_comm_id, title_id, name, alt_names, icon_path,
                         ucp_mtime, ucp_size, dat_mtime, dat_size,
                         total_count, earned_count,
                         platinum_earned, platinum_total,
@@ -531,10 +551,11 @@ def _sync_trophies(
                         silver_earned, silver_total,
                         bronze_earned, bronze_total,
                         progress_pct, last_earned_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(np_comm_id) DO UPDATE SET
                         title_id = CASE WHEN excluded.title_id != '' THEN excluded.title_id ELSE trophy_sets.title_id END,
                         name = excluded.name,
+                        alt_names = CASE WHEN excluded.alt_names != '[]' THEN excluded.alt_names ELSE trophy_sets.alt_names END,
                         icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophy_sets.icon_path END,
                         ucp_mtime = excluded.ucp_mtime,
                         ucp_size = excluded.ucp_size,
@@ -558,6 +579,7 @@ def _sync_trophies(
                         np_id,
                         linked_tid,
                         set_name,
+                        json.dumps(alt_names, ensure_ascii=False),
                         set_icon,
                         ucp_mtime,
                         ucp_size,
@@ -645,6 +667,21 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
                     (item["ps5_size"], item["title_id"] or ex["title_id"], now, ex["id"]),
                 )
 
+        # Normalize stored video extensions (.webm vs .mp4) for previously archived rows
+        for r in conn.execute(
+            "SELECT id, filename, local_path FROM media WHERE kind = 'video' AND local_path IS NOT NULL AND local_path != ''"
+        ).fetchall():
+            ext = Path(r["filename"]).suffix.lower()
+            if ext not in (".mp4", ".webm", ".mkv", ".mov"):
+                ext = ".mp4"
+            expected_rel = f"media/videos/{r['id']}{ext}"
+            if r["local_path"] != expected_rel:
+                old_abs = DATA_DIR / r["local_path"]
+                new_abs = DATA_DIR / expected_rel
+                if old_abs.is_file() and not new_abs.exists():
+                    old_abs.rename(new_abs)
+                    conn.execute("UPDATE media SET local_path = ? WHERE id = ?", (expected_rel, r["id"]))
+
         to_archive = [
             dict(r)
             for r in conn.execute(
@@ -694,11 +731,22 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
             finally:
                 tmp_raw.unlink(missing_ok=True)
         else:
-            # Video: skip auto-re-download if it already has a thumb and was LRU-evicted
+            # Video: preserve exact extension (.webm vs .mp4); skip re-download if LRU-evicted
+            ext = Path(row["filename"]).suffix.lower()
+            if ext not in (".mp4", ".webm", ".mkv", ".mov"):
+                ext = ".mp4"
+            vid_rel = f"media/videos/{mid}{ext}"
+            vid_abs = DATA_DIR / vid_rel
+            # Migrate old .mp4 path if original file was .webm
+            old_rel = row.get("local_path") or ""
+            if old_rel and old_rel != vid_rel and (DATA_DIR / old_rel).is_file() and not vid_abs.exists():
+                (DATA_DIR / old_rel).rename(vid_abs)
+                with db_session(write=True) as conn:
+                    conn.execute("UPDATE media SET local_path = ? WHERE id = ?", (vid_rel, mid))
+                row["local_path"] = vid_rel
+
             if row["thumb_path"] and (DATA_DIR / row["thumb_path"]).exists() and not row["local_path"]:
                 continue
-            vid_rel = f"media/videos/{mid}.mp4"
-            vid_abs = DATA_DIR / vid_rel
             try:
                 if not vid_abs.exists() or vid_abs.stat().st_size == 0:
                     cli.download_file(row["ps5_path"], vid_abs, unsafe_read=False, timeout_sec=300.0)
@@ -718,6 +766,33 @@ def _sync_media(cli: PS5Client, now: int, summary: dict) -> None:
                 summary["videos_archived"] += 1
             except Exception as exc:
                 summary["warnings"].append(f"video {row['filename']}: {exc}")
+
+    # Also ensure any media-only title_ids (e.g. captured before helper ran) exist or get resolved names
+    with db_session() as conn:
+        media_tids = {
+            r["title_id"]
+            for r in conn.execute("SELECT DISTINCT title_id FROM media WHERE title_id != ''").fetchall()
+        }
+        known_tids = {
+            r["title_id"]
+            for r in conn.execute("SELECT title_id FROM games WHERE name != '' AND name != title_id").fetchall()
+        }
+    for tid in sorted(media_tids - known_tids):
+        if not tid.startswith(("PPSA", "CUSA")):
+            continue
+        resolved = cli.lookup_title_name(tid)
+        if resolved:
+            with db_session(write=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO games(title_id, name, platform, is_installed, is_game, first_seen_at, updated_at)
+                    VALUES (?, ?, ?, 0, 1, ?, ?)
+                    ON CONFLICT(title_id) DO UPDATE SET
+                        name = CASE WHEN games.name = '' OR games.name = games.title_id THEN excluded.name ELSE games.name END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (tid, resolved, "PS5" if tid.startswith("PPSA") else "PS4", now, now),
+                )
 
     evict_res = enforce_video_cache_limit()
     summary["videos_evicted"] = evict_res["evicted"]
@@ -753,8 +828,8 @@ def run_sync(trigger: str = "auto") -> dict:
 
         uid, uid_hex = _sync_profile(cli, now)
         npbind_by_title = _sync_games_and_assets(cli, uid, now, summary)
-        _sync_trophies(cli, uid_hex, npbind_by_title, preferred_lang, now, summary)
         _sync_media(cli, now, summary)
+        _sync_trophies(cli, uid_hex, npbind_by_title, preferred_lang, now, summary)
 
         finish_sync_run(run_id, "ok", summary=summary)
         _set_live(last_sync_at=int(time.time()), last_error="")
@@ -776,7 +851,10 @@ def fetch_video_on_demand(media_row: dict) -> Path:
     """Re-download an evicted video from PS5 on demand when streaming is requested."""
     ps5_path = media_row["ps5_path"]
     mid = media_row["id"]
-    vid_rel = f"media/videos/{mid}.mp4"
+    ext = Path(media_row["filename"]).suffix.lower()
+    if ext not in (".mp4", ".webm", ".mkv", ".mov"):
+        ext = ".mp4"
+    vid_rel = f"media/videos/{mid}{ext}"
     vid_abs = DATA_DIR / vid_rel
     thumb_rel = f"media/thumbs/{mid}.jpg"
     thumb_abs = DATA_DIR / thumb_rel

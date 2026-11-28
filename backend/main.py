@@ -65,6 +65,7 @@ def _asset_url(rel_path: str | None) -> str:
 
 
 def _serialize_game(row: dict, trophy_row: dict | None, media_stats: dict | None, recent_media: list[dict]) -> dict:
+    icon_rel = row["icon_path"] or (trophy_row["icon_path"] if trophy_row else "")
     return {
         "title_id": row["title_id"],
         "name": row["name"] or row["title_id"],
@@ -74,7 +75,7 @@ def _serialize_game(row: dict, trophy_row: dict | None, media_stats: dict | None
         "last_played_at": int(row["last_played_at"] or 0),
         "launches": int(row["helper_launches"] or 0),
         "content_version": row["content_version"] or "",
-        "icon_url": _asset_url(row["icon_path"]),
+        "icon_url": _asset_url(icon_rel),
         "hero_url": _asset_url(row["hero_path"]),
         "trophy_set_id": row["trophy_set_id"] or (trophy_row["np_comm_id"] if trophy_row else ""),
         "trophies": (
@@ -487,13 +488,22 @@ def list_media(
 
     with db_session() as conn:
         rows = [dict(r) for r in conn.execute(f"SELECT * FROM media WHERE {where_sql} ORDER BY {order}", params).fetchall()]
-        game_rows = conn.execute("SELECT title_id, name, icon_path FROM games").fetchall()
+        game_rows = conn.execute("SELECT title_id, name, icon_path, trophy_set_id FROM games").fetchall()
+        tset_by_id = {
+            r["np_comm_id"]: dict(r)
+            for r in conn.execute("SELECT np_comm_id, title_id, icon_path FROM trophy_sets").fetchall()
+        }
+        tset_by_tid = {s["title_id"]: s for s in tset_by_id.values() if s["title_id"]}
         title_counts = conn.execute(
             "SELECT title_id, COUNT(*) AS c FROM media WHERE deleted_from_nas = 0 AND title_id != '' GROUP BY title_id ORDER BY c DESC"
         ).fetchall()
 
     game_names = {r["title_id"]: r["name"] or r["title_id"] for r in game_rows}
-    game_icons = {r["title_id"]: _asset_url(r["icon_path"]) for r in game_rows}
+    game_icons = {}
+    for r in game_rows:
+        tset = tset_by_id.get(r["trophy_set_id"]) or tset_by_tid.get(r["title_id"])
+        icon_rel = r["icon_path"] or (tset["icon_path"] if tset else "")
+        game_icons[r["title_id"]] = _asset_url(icon_rel)
     games_filter = [
         {
             "title_id": r["title_id"],
@@ -660,16 +670,17 @@ def get_media_file(media_id: str, request: Request) -> Response:
         conn.execute("UPDATE media SET last_accessed_at = ? WHERE id = ?", (int(time.time()), media_id))
     if item["kind"] == "screenshot":
         return FileResponse(fp, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
-    return _stream_range(fp, "video/mp4", request.headers.get("range"))
+    ctype = "video/webm" if fp.suffix.lower() == ".webm" else "video/mp4"
+    return _stream_range(fp, ctype, request.headers.get("range"))
 
 
 @app.get("/api/media/{media_id}/download")
 def download_media_file(media_id: str) -> Response:
     item, fp = _resolve_media_file(media_id)
-    ext = ".jpg" if item["kind"] == "screenshot" else ".mp4"
+    ext = ".jpg" if item["kind"] == "screenshot" else (fp.suffix.lower() or ".mp4")
     stem = Path(item["filename"]).stem
     dl_name = f"{stem}{ext}"
-    ctype = "image/jpeg" if item["kind"] == "screenshot" else "video/mp4"
+    ctype = "image/jpeg" if item["kind"] == "screenshot" else ("video/webm" if ext == ".webm" else "video/mp4")
     return FileResponse(fp, media_type=ctype, filename=dl_name)
 
 
