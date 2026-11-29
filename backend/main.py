@@ -80,7 +80,7 @@ class SettingsReq(BaseModel):
     sync_interval_sec: int | None = None
     preferred_lang: str | None = None
     ui_lang: Literal["auto", "zh", "en"] | None = None
-    ui_theme: Literal["ps-blue", "cosmic-red", "galactic-purple", "emerald-cyber", "amber-gold", "graphite-oled"] | None = None
+    ui_theme: Literal["ps-blue", "ps5-white", "cosmic-red", "galactic-purple", "emerald-cyber", "amber-gold", "graphite-oled"] | None = None
 
 
 class CleanupReq(BaseModel):

@@ -33,11 +33,11 @@ export const uiIcons = {
 };
 
 const _GRADE_COLORS = {
-  platinum: "#d8ebff",
-  gold: "#f4c64f",
-  silver: "#cfd9e6",
-  bronze: "#d28a5a",
-  unknown: "#8a99b2",
+  platinum: "var(--platinum)",
+  gold: "var(--gold)",
+  silver: "var(--silver)",
+  bronze: "var(--bronze)",
+  unknown: "var(--text-muted)",
 };
 
 export function trophyGradeSvg(grade, size = 16) {

@@ -17,7 +17,7 @@ A sleek, self-hosted personal PlayStation 5 hub — archiving playtime, Sony tro
   - **Balanced (平衡, default)**: Full-res JPEGs, auto-archived videos, 10 GB LRU eviction cap (favorites never evicted).
   - **Full Archive (完整归档)**: Full-res JPEGs and unlimited local video retention (`VIDEO_CACHE_LIMIT_MB=0`).
 - **Web Onboarding & Optional `ADMIN_PIN`**: Configure & test PS5 IP / FTP port from the browser UI on first run; set `ADMIN_PIN` to lock settings, sync, favorite, launch, and delete behind a clean PIN prompt while leaving browsing open.
-- **6 PlayStation Glass Themes, Bilingual UI & Auto Cache-Busting**: Switch between 6 dark OLED glass themes (`Midnight Blue`, `Cosmic Red`, `Galactic Purple`, `Emerald Cyber`, `Obsidian Gold`, `Pure OLED`), Chinese/English UI, PWA `manifest.webmanifest`, and versioned static asset URLs (`/v/<rev>/...`) preventing stale browser JS/CSS caches after upgrades.
+- **7 PlayStation Themes (including PS5 Glacier White), Bilingual UI & Auto Cache-Busting**: Switch between 6 dark OLED glass themes (`Midnight Blue`, `Cosmic Red`, `Galactic Purple`, `Emerald Cyber`, `Obsidian Gold`, `Pure OLED`) plus light `PS5 Glacier White` (`ps5-white`), frosted liquid-glass mobile dock, Chinese/English UI, PWA `manifest.webmanifest`, and versioned static asset URLs (`/v/<rev>/...`) preventing stale browser JS/CSS caches after upgrades.
 
 ---
 

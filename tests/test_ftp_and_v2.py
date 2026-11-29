@@ -446,6 +446,11 @@ class TestAdminPinAndEndpoints(unittest.TestCase):
                 r_bad = client.patch("/api/settings", json={"ui_theme": "not-a-theme"}, headers=hdr)
                 self.assertEqual(r_bad.status_code, 422)
 
+                r_white = client.patch("/api/settings", json={"ui_theme": "ps5-white"}, headers=hdr)
+                self.assertEqual(r_white.status_code, 200)
+                self.assertEqual(r_white.json()["settings"]["ui_theme"], "ps5-white")
+                self.assertEqual(client.get("/api/status").json()["ui_theme"], "ps5-white")
+
 
 if __name__ == "__main__":
     unittest.main()

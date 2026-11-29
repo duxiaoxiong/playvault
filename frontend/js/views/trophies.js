@@ -23,10 +23,16 @@ export function createTrophiesView({ setHeroBackdrop }) {
     const c = 2 * Math.PI * r;
     const offset = c * (1 - Math.max(0, Math.min(100, pct)) / 100);
     const color =
-      tier === "platinum" ? "#d8ebff" : tier === "gold" ? "#f4c64f" : tier === "silver" ? "#cfd9e6" : "#d28a5a";
+      tier === "platinum"
+        ? "var(--platinum)"
+        : tier === "gold"
+          ? "var(--gold)"
+          : tier === "silver"
+            ? "var(--silver)"
+            : "var(--bronze)";
     return `
       <svg width="86" height="86" viewBox="0 0 86 86" aria-hidden="true">
-        <circle cx="43" cy="43" r="${r}" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="5"/>
+        <circle cx="43" cy="43" r="${r}" fill="none" stroke="var(--ring-track, rgba(255,255,255,0.1))" stroke-width="5"/>
         <circle cx="43" cy="43" r="${r}" fill="none" stroke="${color}" stroke-width="5"
           stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>
       </svg>

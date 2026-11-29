@@ -4,6 +4,7 @@ const STORAGE_KEY = "playvault_ui_theme";
 
 export const THEMES = [
   { id: "ps-blue", nameKey: "theme.ps-blue", swatch: ["#0070d1", "#3aa0ff"], bgHex: "#06090f" },
+  { id: "ps5-white", nameKey: "theme.ps5-white", swatch: ["#f8fafc", "#0070d1"], bgHex: "#eef2f7" },
   { id: "cosmic-red", nameKey: "theme.cosmic-red", swatch: ["#d91c48", "#ff4d79"], bgHex: "#0e0609" },
   { id: "galactic-purple", nameKey: "theme.galactic-purple", swatch: ["#7c3aed", "#b784ff"], bgHex: "#090612" },
   { id: "emerald-cyber", nameKey: "theme.emerald-cyber", swatch: ["#059669", "#2ee6a8"], bgHex: "#050d0c" },

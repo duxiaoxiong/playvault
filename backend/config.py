@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 
 PORT = int(os.environ.get("PORT", "19120"))
 ENGINE_URL = os.environ.get("ENGINE", "").rstrip("/")
@@ -19,6 +19,7 @@ ADMIN_PIN = os.environ.get("ADMIN_PIN", "").strip()
 
 VALID_UI_THEMES = (
     "ps-blue",
+    "ps5-white",
     "cosmic-red",
     "galactic-purple",
     "emerald-cyber",

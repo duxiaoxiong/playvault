@@ -29,8 +29,47 @@
   --gold: #f4c64f;
   --silver: #cfd9e6;
   --bronze: #d28a5a;
+  --ring-track: rgba(255, 255, 255, 0.1);
+  --dock-bg: rgba(var(--bg-rgb), 0.42);
+  --dock-border: rgba(255, 255, 255, 0.22);
+  --dock-highlight: rgba(255, 255, 255, 0.28);
   --ease: cubic-bezier(0.23, 1, 0.32, 1);
   --radius-card: 18px;
+}
+
+[data-theme="ps5-white"] {
+  --bg: #eef2f7;
+  --bg-rgb: 238, 242, 247;
+  --bg-radial-1: rgba(0, 112, 209, 0.14);
+  --bg-radial-2: rgba(148, 178, 218, 0.24);
+  --surface: rgba(255, 255, 255, 0.72);
+  --surface-strong: rgba(255, 255, 255, 0.88);
+  --surface-panel: rgba(246, 249, 253, 0.94);
+  --surface-card-solid: #e2e8f0;
+  --surface-tile: rgba(255, 255, 255, 0.88);
+  --surface-hover: rgba(15, 23, 42, 0.06);
+  --border: rgba(15, 23, 42, 0.1);
+  --border-bright: rgba(15, 23, 42, 0.24);
+  --text: #0f172a;
+  --text-dim: #475569;
+  --text-muted: #7c8ba1;
+  --ps-blue: #005bb5;
+  --ps-glow: #0070d1;
+  --ps-accent-rgb: 0, 112, 209;
+  --ps-glow-rgb: 0, 112, 209;
+  --btn-primary-start: #0058b3;
+  --btn-primary-end: #0078e7;
+  --accent-soft-text: #0054a8;
+  --avatar-grad-end: #1e40af;
+  --ok: #16a34a;
+  --platinum: #3b6ea5;
+  --gold: #b57c08;
+  --silver: #64748b;
+  --bronze: #a0592b;
+  --ring-track: rgba(15, 23, 42, 0.11);
+  --dock-bg: rgba(255, 255, 255, 0.48);
+  --dock-border: rgba(255, 255, 255, 0.82);
+  --dock-highlight: rgba(255, 255, 255, 0.96);
 }
 
 [data-theme="cosmic-red"] {
@@ -1666,11 +1705,11 @@ button, a, [role="button"] {
     gap: 4px;
     padding: 5px;
     border-radius: 999px;
-    background: var(--surface-panel);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    backdrop-filter: blur(26px) saturate(140%);
-    -webkit-backdrop-filter: blur(26px) saturate(140%);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%), var(--dock-bg);
+    border: 1px solid var(--dock-border);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 var(--dock-highlight), inset 0 -1px 0 rgba(0, 0, 0, 0.22);
   }
   .dock-btn {
     width: 54px;
@@ -1692,9 +1731,9 @@ button, a, [role="button"] {
     justify-content: center;
   }
   .dock-btn.active {
-    background: rgba(var(--ps-accent-rgb), 0.26);
+    background: rgba(var(--ps-accent-rgb), 0.34);
     color: #fff;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 14px rgba(var(--ps-glow-rgb), 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 14px rgba(var(--ps-glow-rgb), 0.2);
   }
   .toast-root {
     bottom: calc(72px + env(safe-area-inset-bottom, 0px));
@@ -2057,6 +2096,270 @@ button, a, [role="button"] {
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.28);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+/* ---------------- PS5 Glacier White Light Theme Overrides ---------------- */
+[data-theme="ps5-white"] .hero-img {
+  filter: saturate(1.06) brightness(0.98);
+}
+
+[data-theme="ps5-white"] .hero-backdrop.dimmed .hero-img.visible {
+  opacity: 0.22;
+  filter: blur(18px) saturate(1.1);
+}
+
+[data-theme="ps5-white"] .hero-vignette {
+  background:
+    linear-gradient(90deg, rgba(var(--bg-rgb), 0.92) 0%, rgba(var(--bg-rgb), 0.72) 44%, rgba(var(--bg-rgb), 0.16) 100%),
+    linear-gradient(180deg, rgba(var(--bg-rgb), 0.72) 0%, rgba(var(--bg-rgb), 0.08) 32%, rgba(var(--bg-rgb), 0.74) 76%, var(--bg) 100%);
+}
+
+[data-theme="ps5-white"] .topbar {
+  background: linear-gradient(180deg, rgba(var(--bg-rgb), 0.88) 0%, rgba(var(--bg-rgb), 0.45) 75%, transparent 100%);
+}
+
+[data-theme="ps5-white"] .hero-title {
+  color: #0b1526;
+  text-shadow: 0 2px 18px rgba(255, 255, 255, 0.75);
+}
+
+[data-theme="ps5-white"] .metric-val {
+  color: var(--text);
+}
+
+[data-theme="ps5-white"] .profile-avatar {
+  color: #fff;
+}
+
+[data-theme="ps5-white"] .nav-tab.active {
+  color: var(--ps-blue);
+  background: rgba(255, 255, 255, 0.84);
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+[data-theme="ps5-white"] .status-pill,
+[data-theme="ps5-white"] .icon-btn,
+[data-theme="ps5-white"] .profile-pill,
+[data-theme="ps5-white"] .library-toggle-btn,
+[data-theme="ps5-white"] .btn-glass {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+[data-theme="ps5-white"] .pill {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: var(--text);
+}
+
+[data-theme="ps5-white"] .pill.ps5 {
+  background: rgba(var(--ps-accent-rgb), 0.12);
+  border-color: rgba(var(--ps-accent-rgb), 0.28);
+  color: var(--accent-soft-text);
+}
+
+[data-theme="ps5-white"] .pill.installed {
+  color: #0e7c3e;
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.28);
+}
+
+[data-theme="ps5-white"] .pill.archived {
+  color: var(--text-dim);
+  background: rgba(15, 23, 42, 0.05);
+}
+
+[data-theme="ps5-white"] .level-badge {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+[data-theme="ps5-white"] .glass-panel {
+  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+[data-theme="ps5-white"] .game-tile {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+[data-theme="ps5-white"] .game-tile.selected {
+  border-color: var(--ps-glow);
+  box-shadow: 0 10px 26px rgba(0, 112, 209, 0.28), 0 0 0 2px rgba(0, 112, 209, 0.22);
+}
+
+[data-theme="ps5-white"] .media-card {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+[data-theme="ps5-white"] .media-card-overlay {
+  --text-dim: #d1dae8;
+  color: #fff;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.28) 0%, transparent 40%, rgba(15, 23, 42, 0.84) 100%);
+}
+
+[data-theme="ps5-white"] .tile-platform-dot,
+[data-theme="ps5-white"] .mini-play-badge,
+[data-theme="ps5-white"] .media-badge,
+[data-theme="ps5-white"] .media-duration-badge {
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+}
+
+[data-theme="ps5-white"] .media-badge.fav {
+  color: #ffd35c;
+}
+
+[data-theme="ps5-white"] .filter-pill {
+  background: rgba(255, 255, 255, 0.68);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: var(--text-dim);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+[data-theme="ps5-white"] .filter-pill.active {
+  background: rgba(var(--ps-accent-rgb), 0.14);
+  border-color: rgba(var(--ps-glow-rgb), 0.55);
+  color: var(--ps-blue);
+  box-shadow: 0 4px 14px rgba(0, 112, 209, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+[data-theme="ps5-white"] .drawer-panel {
+  box-shadow: -16px 0 40px rgba(15, 23, 42, 0.12);
+}
+
+[data-theme="ps5-white"] .drawer-card,
+[data-theme="ps5-white"] .grade-stat-box,
+[data-theme="ps5-white"] .mode-card,
+[data-theme="ps5-white"] .profile-choice,
+[data-theme="ps5-white"] .theme-swatch-btn,
+[data-theme="ps5-white"] .mini-thumb {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+[data-theme="ps5-white"] .mode-card.active,
+[data-theme="ps5-white"] .profile-choice.active,
+[data-theme="ps5-white"] .theme-swatch-btn.active {
+  color: var(--ps-blue);
+  background: rgba(var(--ps-accent-rgb), 0.11);
+  border-color: var(--ps-glow);
+  box-shadow: 0 0 0 1px rgba(var(--ps-glow-rgb), 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+[data-theme="ps5-white"] .profile-choice strong,
+[data-theme="ps5-white"] .mode-card-head strong {
+  color: var(--text);
+}
+
+[data-theme="ps5-white"] .theme-swatch-dot {
+  border-color: rgba(15, 23, 42, 0.18);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="ps5-white"] .glass-input {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: var(--text);
+}
+
+[data-theme="ps5-white"] .glass-input:focus {
+  background: #fff;
+  border-color: var(--ps-glow);
+}
+
+[data-theme="ps5-white"] .storage-bar,
+[data-theme="ps5-white"] .progress-bar-track {
+  background: rgba(15, 23, 42, 0.1);
+}
+
+[data-theme="ps5-white"] .sync-log-row {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+
+[data-theme="ps5-white"] .modal-card,
+[data-theme="ps5-white"] .profile-popover {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.18);
+}
+
+[data-theme="ps5-white"] .btn-danger-ghost {
+  background: rgba(225, 29, 72, 0.1);
+  border-color: rgba(225, 29, 72, 0.3);
+  color: #be123c;
+}
+
+[data-theme="ps5-white"] .toast {
+  background: rgba(15, 23, 42, 0.92);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+[data-theme="ps5-white"] .form-banner.ok {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.35);
+  color: #15803d;
+}
+
+[data-theme="ps5-white"] .form-banner.error {
+  background: rgba(225, 29, 72, 0.1);
+  border-color: rgba(225, 29, 72, 0.35);
+  color: #be123c;
+}
+
+[data-theme="ps5-white"] .lightbox-backdrop {
+  --text: #f4f7fc;
+  --text-dim: #9aa7bd;
+  --surface: rgba(255, 255, 255, 0.12);
+  --surface-strong: rgba(15, 22, 35, 0.78);
+  --surface-hover: rgba(255, 255, 255, 0.2);
+  --border: rgba(255, 255, 255, 0.2);
+  --border-bright: rgba(255, 255, 255, 0.36);
+  background: rgba(6, 9, 15, 0.94);
+  color: #f4f7fc;
+}
+
+[data-theme="ps5-white"] .lightbox-backdrop .icon-btn,
+[data-theme="ps5-white"] .lightbox-backdrop .btn-glass,
+[data-theme="ps5-white"] .lightbox-backdrop .lightbox-nav {
+  color: #fff;
+  box-shadow: none;
+}
+
+[data-theme="ps5-white"] .lightbox-backdrop .btn-danger-ghost {
+  background: rgba(255, 93, 108, 0.16);
+  border-color: rgba(255, 93, 108, 0.42);
+  color: #ff9ba4;
+}
+
+[data-theme="ps5-white"] .mobile-dock {
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16), inset 0 1px 0 var(--dock-highlight), inset 0 -1px 0 rgba(15, 23, 42, 0.08);
+}
+
+[data-theme="ps5-white"] .dock-btn.active {
+  background: rgba(var(--ps-accent-rgb), 0.16);
+  color: var(--ps-blue);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 12px rgba(0, 112, 209, 0.16);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-theme="ps5-white"] .nav-tab:hover,
+  [data-theme="ps5-white"] .status-pill:hover,
+  [data-theme="ps5-white"] .icon-btn:hover,
+  [data-theme="ps5-white"] .profile-pill:hover,
+  [data-theme="ps5-white"] .library-toggle-btn:hover,
+  [data-theme="ps5-white"] .filter-pill:hover,
+  [data-theme="ps5-white"] .theme-swatch-btn:hover {
+    color: var(--text);
+    background: var(--surface-hover);
+  }
+  [data-theme="ps5-white"] .btn-glass:hover:not(:disabled) {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.96);
+    border-color: var(--border-bright);
+  }
+  [data-theme="ps5-white"] .btn-danger-ghost:hover:not(:disabled) {
+    background: rgba(225, 29, 72, 0.18);
+  }
 }
 
 @media (pointer: coarse) {
