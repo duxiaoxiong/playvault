@@ -5,20 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#06090f" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>PlayVault</title>
   <script>
     (function () {
       try {
         var t = localStorage.getItem("playvault_ui_theme");
-        if (t) document.documentElement.dataset.theme = t;
+        if (t) {
+          document.documentElement.dataset.theme = t;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta && t === "ps5-white") meta.setAttribute("content", "#eef2f7");
+        }
       } catch (e) {}
     })();
   </script>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="/css/app.css" />
 </head>
 <body>
@@ -43,14 +50,17 @@
       </div>
 
       <div class="topbar-right">
-        <button class="status-pill" id="console-status-pill" title="PS5 主机状态" type="button">
-          <span class="status-dot"></span>
-          <span class="status-text">检测中…</span>
-        </button>
-        <button class="icon-btn" id="btn-sync" title="立即同步" aria-label="立即同步"></button>
-        <button class="icon-btn" id="btn-storage" title="存储与连接设置" aria-label="存储与连接设置"></button>
+        <div class="status-anchor">
+          <button class="status-pill" id="console-status-pill" title="PS5 主机状态" type="button" aria-expanded="false">
+            <span class="status-dot"></span>
+            <span class="status-text">检测中…</span>
+          </button>
+          <div id="status-popover-root"></div>
+        </div>
+        <button class="icon-btn" id="btn-sync" title="立即同步" aria-label="立即同步" type="button"></button>
+        <button class="icon-btn" id="btn-storage" title="存储与连接设置" aria-label="存储与连接设置" type="button"></button>
         <div class="profile-anchor">
-          <button class="profile-pill" id="profile-pill" title="个人奖杯等级">
+          <button class="profile-pill" id="profile-pill" title="个人奖杯等级" type="button" aria-expanded="false">
             <span class="profile-avatar" id="profile-avatar">U</span>
             <span class="profile-name" id="profile-name">User1</span>
             <span class="level-badge" id="profile-level">Lv.1</span>
@@ -63,13 +73,13 @@
     <main id="main-content" class="main-content"></main>
 
     <nav class="mobile-dock" aria-label="Bottom navigation">
-      <button class="dock-btn active" data-tab="games" data-i18n-aria="nav.games" aria-label="游玩" title="游玩">
+      <button class="dock-btn active" data-tab="games" data-i18n-aria="nav.games" aria-label="游玩" title="游玩" type="button">
         <span class="dock-icon" data-icon="games"></span>
       </button>
-      <button class="dock-btn" data-tab="trophies" data-i18n-aria="nav.trophies" aria-label="奖杯" title="奖杯">
+      <button class="dock-btn" data-tab="trophies" data-i18n-aria="nav.trophies" aria-label="奖杯" title="奖杯" type="button">
         <span class="dock-icon" data-icon="trophies"></span>
       </button>
-      <button class="dock-btn" data-tab="media" data-i18n-aria="nav.media" aria-label="媒体" title="媒体">
+      <button class="dock-btn" data-tab="media" data-i18n-aria="nav.media" aria-label="媒体" title="媒体" type="button">
         <span class="dock-icon" data-icon="media"></span>
       </button>
     </nav>

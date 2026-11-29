@@ -59,11 +59,16 @@ class PS5UploadProvider(ConsoleProvider):
     def get_avatar_bytes(self, uid: int) -> bytes | None:
         return self._cli.get_avatar_bytes(uid)
 
-    def get_installed_apps(self) -> list[dict]:
+    def scan_installed_apps(self) -> tuple[list[dict], bool]:
         try:
-            return self._cli.get_installed_apps()
+            apps = self._cli.get_installed_apps()
+            return apps, True
         except EngineError as exc:
             raise ProviderError(str(exc)) from exc
+
+    def get_installed_apps(self) -> list[dict]:
+        apps, _ = self.scan_installed_apps()
+        return apps
 
     def get_activity(self) -> dict:
         try:
@@ -97,17 +102,25 @@ class PS5UploadProvider(ConsoleProvider):
         except EngineError as exc:
             raise ProviderError(str(exc)) from exc
 
-    def list_screenshots(self) -> list[dict]:
+    def scan_screenshots(self) -> tuple[list[dict], bool]:
         try:
-            return self._cli.list_screenshots()
+            return self._cli.list_screenshots(), True
         except EngineError as exc:
             raise ProviderError(str(exc)) from exc
 
-    def list_videos(self) -> list[dict]:
+    def scan_videos(self) -> tuple[list[dict], bool]:
         try:
-            return self._cli.list_videos()
+            return self._cli.list_videos(), True
         except EngineError as exc:
             raise ProviderError(str(exc)) from exc
+
+    def list_screenshots(self) -> list[dict]:
+        items, _ = self.scan_screenshots()
+        return items
+
+    def list_videos(self) -> list[dict]:
+        items, _ = self.scan_videos()
+        return items
 
     def launch_app(self, title_id: str) -> dict:
         try:
@@ -143,6 +156,7 @@ class PS5UploadProvider(ConsoleProvider):
                     "detail": f"PS5Upload helper 不可达 ({self.engine_url} -> {self.console_addr})",
                     "capabilities": self.capabilities(),
                     "profiles": [],
+                    "checks": {"engine_reachable": False, "profiles": False},
                 }
             profiles = self.get_profiles()
             ms = int((time.time() - t0) * 1000)
@@ -152,6 +166,7 @@ class PS5UploadProvider(ConsoleProvider):
                 "detail": f"PS5Upload 连接成功（{self.console_addr} · {st.get('ps5_kernel', '')[:24]}）",
                 "capabilities": self.capabilities(),
                 "profiles": profiles,
+                "checks": {"engine_reachable": True, "profiles": bool(profiles)},
             }
         except Exception as exc:
             ms = int((time.time() - t0) * 1000)
@@ -161,4 +176,5 @@ class PS5UploadProvider(ConsoleProvider):
                 "detail": str(exc),
                 "capabilities": self.capabilities(),
                 "profiles": [],
+                "checks": {"engine_reachable": False, "profiles": False},
             }

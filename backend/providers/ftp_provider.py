@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -163,12 +164,18 @@ class FtpProvider(ConsoleProvider):
                     return res
                 except ProviderError:
                     raise
+                except ValueError:
+                    # Aborted mid-stream (e.g. max_bytes exceeded): drop stale control stream
+                    self._drop_conn()
+                    raise
                 except ftplib.error_perm as exc:
                     msg = str(exc)
-                    # 550 means missing path or unreadable optional file; server is healthy
-                    if missing_ok or msg.startswith("550"):
+                    # Only treat 550 as non-fatal missing file when explicitly requested
+                    if missing_ok and msg.startswith("550"):
                         self._consecutive_failures = 0
                         return None
+                    if msg.startswith("550"):
+                        self._consecutive_failures = 0
                     raise ProviderError(f"FTP 错误: {msg}") from exc
                 except (OSError, EOFError, ftplib.error_temp, ftplib.error_proto, ftplib.error_reply) as exc:
                     self._drop_conn()
@@ -193,7 +200,11 @@ class FtpProvider(ConsoleProvider):
                     mtime = _parse_mlsd_time(str(facts.get("modify") or ""))
                     entries.append({"name": name, "kind": kind, "size": size, "mtime": mtime})
                 return entries
-            except ftplib.error_perm:
+            except ftplib.error_perm as exc:
+                # 500/502/504 mean MLSD unsupported -> fall back to LIST; 550 should propagate
+                code = str(exc)[:3]
+                if code == "550":
+                    raise
                 lines: list[str] = []
                 ftp.retrlines(f"LIST {path}", lines.append)
                 return parse_unix_list_lines(lines)
@@ -230,19 +241,29 @@ class FtpProvider(ConsoleProvider):
         unsafe_read: bool = False,
         timeout_sec: float = 300.0,
     ) -> Path:
-        del unsafe_read, timeout_sec
+        del unsafe_read
         dest_file.parent.mkdir(parents=True, exist_ok=True)
-        part = dest_file.with_name(f".{dest_file.name}.part")
+        part = dest_file.with_name(f".{dest_file.name}.{uuid.uuid4().hex[:8]}.part")
 
         def _op(ftp: ftplib.FTP) -> int:
             written = 0
-            with part.open("wb") as f:
-                def _write(chunk: bytes) -> None:
-                    nonlocal written
-                    f.write(chunk)
-                    written += len(chunk)
+            old_timeout = ftp.sock.gettimeout() if ftp.sock else self.timeout
+            if ftp.sock and timeout_sec > 0:
+                ftp.sock.settimeout(timeout_sec)
+            try:
+                with part.open("wb") as f:
+                    def _write(chunk: bytes) -> None:
+                        nonlocal written
+                        f.write(chunk)
+                        written += len(chunk)
 
-                ftp.retrbinary(f"RETR {src_path}", _write, blocksize=65536)
+                    ftp.retrbinary(f"RETR {src_path}", _write, blocksize=65536)
+            finally:
+                if ftp.sock:
+                    try:
+                        ftp.sock.settimeout(old_timeout)
+                    except OSError:
+                        pass
             return written
 
         try:
@@ -292,17 +313,25 @@ class FtpProvider(ConsoleProvider):
                 return raw
         return None
 
-    def get_installed_apps(self) -> list[dict]:
+    def scan_installed_apps(self) -> tuple[list[dict], bool]:
+        """Return (apps, scan_complete). scan_complete is False if primary /user/appmeta failed unexpectedly."""
         apps: dict[str, dict] = {}
-        for root in ("/user/appmeta", "/user/appmeta/external"):
+        primary_ok = False
+        for idx, root in enumerate(("/user/appmeta", "/user/appmeta/external")):
             try:
                 entries = self.list_dir(root)
+                if idx == 0:
+                    primary_ok = True
             except ProviderError:
                 continue
             for e in entries:
                 if e["kind"] == "dir" and _TITLE_DIR_RE.match(e["name"]):
                     apps.setdefault(e["name"], {"title_id": e["name"], "title_name": ""})
-        return list(apps.values())
+        return list(apps.values()), primary_ok
+
+    def get_installed_apps(self) -> list[dict]:
+        apps, _ = self.scan_installed_apps()
+        return apps
 
     def get_activity(self) -> dict:
         return {"titles": [], "current_title": ""}
@@ -314,14 +343,16 @@ class FtpProvider(ConsoleProvider):
                 return raw
         return None
 
-    def _walk_media(self, root: str, exts: set[str]) -> list[dict]:
+    def _walk_media(self, root: str, exts: set[str]) -> tuple[list[dict], bool]:
         items: list[dict] = []
         stack = [root]
+        complete = True
         while stack:
             cur = stack.pop()
             try:
                 entries = self.list_dir(cur)
             except ProviderError:
+                complete = False
                 continue
             for e in entries:
                 name = e["name"]
@@ -331,13 +362,21 @@ class FtpProvider(ConsoleProvider):
                         stack.append(full)
                 elif Path(name).suffix.lower() in exts:
                     items.append({"path": full, "size": int(e["size"] or 0), "mtime": int(e["mtime"] or 0)})
-        return items
+        return items, complete
 
-    def list_screenshots(self) -> list[dict]:
+    def scan_screenshots(self) -> tuple[list[dict], bool]:
         return self._walk_media("/user/av_contents/photo", _SCREENSHOT_EXTS)
 
-    def list_videos(self) -> list[dict]:
+    def scan_videos(self) -> tuple[list[dict], bool]:
         return self._walk_media("/user/av_contents/video", _VIDEO_EXTS)
+
+    def list_screenshots(self) -> list[dict]:
+        items, _ = self.scan_screenshots()
+        return items
+
+    def list_videos(self) -> list[dict]:
+        items, _ = self.scan_videos()
+        return items
 
     def launch_app(self, title_id: str) -> dict:
         del title_id
@@ -359,13 +398,32 @@ class FtpProvider(ConsoleProvider):
                 self._drop_conn()
                 self._connect()
             profiles = self.get_profiles()
+            appmeta_ok = False
+            media_ok = False
+            try:
+                self.list_dir("/user/appmeta")
+                appmeta_ok = True
+            except ProviderError:
+                pass
+            try:
+                self.list_dir("/user/av_contents")
+                media_ok = True
+            except ProviderError:
+                pass
             ms = int((time.time() - t0) * 1000)
+            ok = bool(profiles or appmeta_ok)
+            detail = (
+                f"FTP 连接成功（{self.host}:{self.port}）"
+                if ok
+                else f"已登录 {self.host}:{self.port}，但未能读取 /user/home 与 /user/appmeta，请检查 FTP 根目录权限"
+            )
             return {
-                "ok": True,
+                "ok": ok,
                 "latency_ms": ms,
-                "detail": f"FTP 连接成功（{self.host}:{self.port}）",
+                "detail": detail,
                 "capabilities": self.capabilities(),
                 "profiles": profiles,
+                "checks": {"tcp_auth": True, "profiles": bool(profiles), "appmeta": appmeta_ok, "media": media_ok},
             }
         except Exception as exc:
             ms = int((time.time() - t0) * 1000)
@@ -375,4 +433,5 @@ class FtpProvider(ConsoleProvider):
                 "detail": str(exc),
                 "capabilities": self.capabilities(),
                 "profiles": [],
+                "checks": {"tcp_auth": False, "profiles": False, "appmeta": False, "media": False},
             }

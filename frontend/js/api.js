@@ -1,9 +1,12 @@
-/** API client for PlayVault backend with Admin PIN prompt & single retry. */
+/** API client for PlayVault backend with single-flight Admin PIN prompt, timeouts & client UID scope. */
 
 import { t } from "./i18n.js";
+import { pushOverlay, removeOverlay } from "./overlay.js";
 import { esc } from "./utils.js";
 
 const PIN_KEY = "playvault_admin_pin";
+const VIEW_UID_KEY = "playvault_view_uid";
+let activePinPromise = null;
 
 export function getSavedAdminPin() {
   try {
@@ -22,24 +25,47 @@ export function setSavedAdminPin(pin) {
   }
 }
 
+export function getViewUid() {
+  try {
+    const v = localStorage.getItem(VIEW_UID_KEY);
+    return v && /^\d+$/.test(v) ? Number(v) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setViewUid(uid) {
+  try {
+    if (uid !== null && uid !== undefined && /^\d+$/.test(String(uid))) {
+      localStorage.setItem(VIEW_UID_KEY, String(uid));
+    } else {
+      localStorage.removeItem(VIEW_UID_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function promptAdminPin(initialError = "") {
-  return new Promise((resolve) => {
+  if (activePinPromise) return activePinPromise;
+
+  activePinPromise = new Promise((resolve) => {
     const root = document.getElementById("pin-modal-root");
     if (!root) {
+      activePinPromise = null;
       resolve(null);
       return;
     }
 
+    let settled = false;
     const cleanup = (val) => {
-      document.removeEventListener("keydown", onKey);
+      if (settled) return;
+      settled = true;
+      removeOverlay("pin-modal");
       root.innerHTML = "";
+      activePinPromise = null;
       resolve(val);
     };
-
-    const onKey = (e) => {
-      if (e.key === "Escape") cleanup(null);
-    };
-    document.addEventListener("keydown", onKey);
 
     root.innerHTML = `
       <div class="modal-backdrop modal-backdrop-top" id="pin-backdrop">
@@ -52,7 +78,7 @@ function promptAdminPin(initialError = "") {
           </div>
           <form id="pin-form" class="modal-body">
             <input type="password" id="pin-input" class="glass-input" autocomplete="current-password"
-                   placeholder="${esc(t("pin.placeholder"))}" required />
+                   inputmode="numeric" placeholder="${esc(t("pin.placeholder"))}" required />
             <div id="pin-err" class="form-banner error" style="display:${initialError ? "block" : "none"}">${esc(initialError)}</div>
             <div class="modal-actions">
               <button type="button" class="btn-glass" id="pin-cancel">${esc(t("pin.cancel"))}</button>
@@ -62,6 +88,9 @@ function promptAdminPin(initialError = "") {
         </div>
       </div>
     `;
+
+    const card = root.querySelector(".modal-card");
+    pushOverlay({ id: "pin-modal", container: card, onClose: () => cleanup(null) });
 
     const input = root.querySelector("#pin-input");
     const errEl = root.querySelector("#pin-err");
@@ -76,7 +105,7 @@ function promptAdminPin(initialError = "") {
     root.querySelector("#pin-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const pin = (input?.value || "").trim();
-      if (!pin) return;
+      if (!pin || settled) return;
       submitBtn.disabled = true;
       try {
         const res = await fetch("/api/auth/verify", {
@@ -84,8 +113,16 @@ function promptAdminPin(initialError = "") {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ pin }),
         });
+        if (settled) return;
         if (!res.ok) {
-          errEl.textContent = t("pin.wrong");
+          let errMsg = t("pin.wrong");
+          try {
+            const j = await res.json();
+            if (j?.detail) errMsg = j.detail;
+          } catch {
+            // default message
+          }
+          errEl.textContent = errMsg;
           errEl.style.display = "block";
           submitBtn.disabled = false;
           input?.select();
@@ -94,22 +131,65 @@ function promptAdminPin(initialError = "") {
         setSavedAdminPin(pin);
         cleanup(pin);
       } catch (err) {
+        if (settled) return;
         errEl.textContent = err.message || t("pin.wrong");
         errEl.style.display = "block";
         submitBtn.disabled = false;
       }
     });
   });
+
+  return activePinPromise;
+}
+
+function withUid(url, uidOverride = undefined) {
+  const uid = uidOverride !== undefined ? uidOverride : getViewUid();
+  if (uid === null || uid === undefined) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}uid=${encodeURIComponent(uid)}`;
 }
 
 async function request(url, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
   const pin = getSavedAdminPin();
   const headers = {
-    "Content-Type": "application/json",
-    ...(pin ? { "X-Admin-Pin": pin } : {}),
+    ...(method !== "GET" ? { "Content-Type": "application/json" } : {}),
+    ...(pin && method !== "GET" ? { "X-Admin-Pin": pin } : {}),
     ...(options.headers || {}),
   };
-  const res = await fetch(url, { ...options, headers });
+
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 25000;
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : null;
+
+  let externalAbortHandler = null;
+  if (options.signal) {
+    if (options.signal.aborted) {
+      if (timer) clearTimeout(timer);
+      throw new DOMException("Aborted", "AbortError");
+    }
+    externalAbortHandler = () => controller.abort();
+    options.signal.addEventListener("abort", externalAbortHandler, { once: true });
+  }
+
+  let res;
+  try {
+    res = await fetch(url, {
+      ...options,
+      method,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) throw new Error("Request timeout");
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalAbortHandler && options.signal) {
+      options.signal.removeEventListener("abort", externalAbortHandler);
+    }
+  }
 
   if (res.status === 401 && !options._retried && !options.skipPinPrompt) {
     setSavedAdminPin("");
@@ -135,8 +215,8 @@ async function request(url, options = {}) {
 }
 
 export const api = {
-  getStatus: () => request("/api/status"),
-  triggerSync: () => request("/api/sync", { method: "POST" }),
+  getStatus: (opts = {}) => request(withUid("/api/status", opts.uid), { timeoutMs: 8000, ...opts }),
+  triggerSync: () => request("/api/sync", { method: "POST", timeoutMs: 15000 }),
   verifyPin: (pin) =>
     request("/api/auth/verify", {
       method: "POST",
@@ -147,40 +227,78 @@ export const api = {
   updateConnection: (payload) =>
     request("/api/connection", { method: "PUT", body: JSON.stringify(payload) }),
   testConnection: (payload) =>
-    request("/api/connection/test", { method: "POST", body: JSON.stringify(payload) }),
+    request("/api/connection/test", { method: "POST", body: JSON.stringify(payload), timeoutMs: 30000 }),
   selectProfile: (uid) =>
     request("/api/profile/select", { method: "POST", body: JSON.stringify({ uid }) }),
   renameProfile: (uid, username) =>
     request("/api/profile/rename", { method: "POST", body: JSON.stringify({ uid, username }) }),
-  getGames: () => request("/api/games"),
+  getGames: (opts = {}) => request(withUid("/api/games", opts.uid), opts),
+  pinGame: (titleId, pinned) =>
+    request(withUid(`/api/games/${encodeURIComponent(titleId)}/pin`), {
+      method: "POST",
+      body: JSON.stringify({ pinned }),
+    }),
   launchGame: (titleId) =>
     request(`/api/games/${encodeURIComponent(titleId)}/launch`, { method: "POST" }),
-  getTrophies: () => request("/api/trophies"),
-  getTrophySet: (npCommId, filter = "all", sort = "default") =>
-    request(`/api/trophies/${encodeURIComponent(npCommId)}?filter=${filter}&sort=${sort}`),
-  getMedia: ({ kind = "all", titleId = "", favorited = null, sort = "newest" } = {}) => {
+  getTrophies: (opts = {}) => request(withUid("/api/trophies", opts.uid), opts),
+  getTrophySet: (npCommId, filter = "all", sort = "default", group = "all", opts = {}) =>
+    request(
+      withUid(
+        `/api/trophies/${encodeURIComponent(npCommId)}?filter=${encodeURIComponent(filter)}&sort=${encodeURIComponent(sort)}&group=${encodeURIComponent(group)}`,
+        opts.uid
+      ),
+      opts
+    ),
+  pinTrophy: (npCommId, trophyId, pinned) =>
+    request(withUid(`/api/trophies/${encodeURIComponent(npCommId)}/${trophyId}/pin`), {
+      method: "POST",
+      body: JSON.stringify({ pinned }),
+    }),
+  getMedia: ({ kind = "all", titleId = "", favorited = null, archived = null, q = "", sort = "newest", limit = 0, offset = 0, signal } = {}) => {
     const params = new URLSearchParams({ kind, sort });
     if (titleId) params.set("title_id", titleId);
     if (favorited !== null) params.set("favorited", String(favorited));
-    return request(`/api/media?${params.toString()}`);
+    if (archived !== null) params.set("archived", String(archived));
+    if (q) params.set("q", q);
+    if (limit > 0) params.set("limit", String(limit));
+    if (offset > 0) params.set("offset", String(offset));
+    return request(`/api/media?${params.toString()}`, { signal });
   },
   setFavorite: (id, favorited) =>
     request(`/api/media/${encodeURIComponent(id)}/favorite`, {
       method: "POST",
       body: JSON.stringify({ favorited }),
     }),
+  batchFavorite: (ids, favorited) =>
+    request("/api/media/batch/favorite", {
+      method: "POST",
+      body: JSON.stringify({ ids, favorited }),
+    }),
   deleteMedia: (id, scope) =>
     request(`/api/media/${encodeURIComponent(id)}?scope=${encodeURIComponent(scope)}`, {
       method: "DELETE",
     }),
-  getStorage: () => request("/api/storage"),
-  updateSettings: (payload) =>
-    request("/api/settings", { method: "PATCH", body: JSON.stringify(payload) }),
-  previewPs5Cleanup: (kind = "all", olderThanDays = 0) =>
-    request(`/api/storage/ps5-cleanup/preview?kind=${encodeURIComponent(kind)}&older_than_days=${olderThanDays}`),
-  executePs5Cleanup: (kind = "all", olderThanDays = 0) =>
+  batchDeleteMedia: (ids, scope) =>
+    request("/api/media/batch/delete", {
+      method: "POST",
+      body: JSON.stringify({ ids, scope }),
+      timeoutMs: 60000,
+    }),
+  getStorage: (opts = {}) => request("/api/storage", opts),
+  previewSettingsImpact: ({ videoCacheLimitMb = null, storageProfile = null } = {}) => {
+    const p = new URLSearchParams();
+    if (videoCacheLimitMb !== null) p.set("video_cache_limit_mb", String(videoCacheLimitMb));
+    if (storageProfile !== null) p.set("storage_profile", storageProfile);
+    return request(`/api/settings/preview-impact?${p.toString()}`);
+  },
+  updateSettings: (payload, opts = {}) =>
+    request("/api/settings", { method: "PATCH", body: JSON.stringify(payload), ...opts }),
+  previewPs5Cleanup: (kind = "all", olderThanDays = 0, opts = {}) =>
+    request(`/api/storage/ps5-cleanup/preview?kind=${encodeURIComponent(kind)}&older_than_days=${olderThanDays}`, opts),
+  executePs5Cleanup: (kind = "all", olderThanDays = 0, manifestId = "") =>
     request("/api/storage/ps5-cleanup", {
       method: "POST",
-      body: JSON.stringify({ confirm: true, kind, older_than_days: olderThanDays }),
+      body: JSON.stringify({ confirm: true, kind, older_than_days: olderThanDays, manifest_id: manifestId }),
+      timeoutMs: 120000,
     }),
 };

@@ -1,4 +1,4 @@
-"""Media decoding (HDR JXR -> JPEG), ffmpeg poster thumbnails, and LRU cache eviction."""
+"""Media decoding (HDR JXR -> JPEG), ffmpeg poster thumbnails, and safe LRU cache eviction."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import subprocess
 from io import BytesIO
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 from PIL import Image
@@ -90,24 +91,34 @@ def convert_screenshot(
     return width, height, full_dest.stat().st_size
 
 
-def convert_hero_image(src_bytes: bytes, dest_path: Path, max_width: int = 1920) -> bool:
-    """Convert raw PS5 pic0/pic1 PNG bytes to fast web-sized JPEG hero artwork."""
+def convert_hero_image(src_bytes: bytes, dest_path: Path, max_width: int = 1920) -> Path | None:
+    """Convert raw PS5 pic0/pic1 bytes to web hero artwork (preserving alpha if PNG has transparency)."""
     try:
         with Image.open(BytesIO(src_bytes)) as raw:
-            if raw.mode in ("RGBA", "LA", "P"):
+            has_alpha = False
+            if raw.mode in ("RGBA", "LA") or (raw.mode == "P" and "transparency" in raw.info):
                 rgba = raw.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (6, 9, 15, 255))
-                img = Image.alpha_composite(bg, rgba).convert("RGB")
+                min_a, _ = rgba.getchannel("A").getextrema()
+                has_alpha = min_a < 250
+                img = rgba if has_alpha else rgba.convert("RGB")
             else:
                 img = raw.convert("RGB")
+
             if img.width > max_width:
                 new_h = max(1, int(round(img.height * (max_width / img.width))))
                 img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            img.save(dest_path, format="JPEG", quality=88, optimize=True)
-            return True
+
+            if has_alpha:
+                out_path = dest_path.with_suffix(".png")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                img.save(out_path, format="PNG", optimize=True)
+                return out_path
+            out_path = dest_path.with_suffix(".jpg")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(out_path, format="JPEG", quality=88, optimize=True)
+            return out_path
     except Exception:
-        return False
+        return None
 
 
 def probe_video_meta(video_path: Path) -> tuple[int, int, float, float]:
@@ -263,45 +274,87 @@ def repair_archived_videos() -> int:
     return repaired
 
 
-def enforce_video_cache_limit() -> dict:
-    """Evict oldest un-favorited archived video files until total video cache <= configured MB limit (0 = unlimited)."""
+def _video_lru_candidates(conn) -> tuple[int, list[dict]]:
+    rows = conn.execute(
+        """
+        SELECT id, local_path, local_size, favorited, ps5_exists,
+               COALESCE(NULLIF(last_accessed_at, 0), captured_at, created_at) AS lru_ts
+        FROM media
+        WHERE kind = 'video' AND archived = 1 AND local_path IS NOT NULL AND local_path != ''
+        ORDER BY lru_ts ASC, captured_at ASC
+        """
+    ).fetchall()
+    total_bytes = 0
+    items: list[dict] = []
+    for r in rows:
+        fp = DATA_DIR / r["local_path"]
+        sz = fp.stat().st_size if fp.exists() else int(r["local_size"] or 0)
+        total_bytes += sz
+        items.append({**dict(r), "_size": sz, "_path": fp})
+    return total_bytes, items
+
+
+def preview_video_cache_eviction(limit_mb: int, active_leases: Iterable[str] = ()) -> dict:
+    """Dry-run LRU cache eviction impact without deleting any files."""
+    if limit_mb <= 0:
+        return {"would_evict": 0, "would_free_bytes": 0, "protected_remaining": 0}
+    limit_bytes = limit_mb * 1024 * 1024
+    leases = set(active_leases)
+    with db_session() as conn:
+        total_bytes, rows = _video_lru_candidates(conn)
+    if total_bytes <= limit_bytes:
+        return {"would_evict": 0, "would_free_bytes": 0, "protected_remaining": 0}
+    evict = 0
+    freed = 0
+    rem = total_bytes
+    for r in rows:
+        if rem <= limit_bytes:
+            break
+        # Never evict favorited, active leases, or the last remaining copy (ps5_exists = 0)
+        if int(r["favorited"] or 0) == 1 or int(r["ps5_exists"] or 0) == 0 or r["id"] in leases:
+            continue
+        evict += 1
+        freed += r["_size"]
+        rem = max(0, rem - r["_size"])
+    return {
+        "would_evict": evict,
+        "would_free_bytes": freed,
+        "protected_remaining": max(0, rem - limit_bytes),
+    }
+
+
+def enforce_video_cache_limit(active_leases: Iterable[str] = ()) -> dict:
+    """Evict oldest un-favorited archived video files ONLY when PS5 copy still exists."""
     limit_mb = get_int_setting("video_cache_limit_mb", 10240)
     if limit_mb <= 0:
-        return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": 0}
+        return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": 0, "skipped_last_copy": 0}
     limit_bytes = limit_mb * 1024 * 1024
+    leases = set(active_leases)
 
     evicted_count = 0
     freed_bytes = 0
+    skipped_last_copy = 0
 
     with db_session(write=True) as conn:
-        rows = conn.execute(
-            """
-            SELECT id, local_path, local_size, favorited,
-                   COALESCE(NULLIF(last_accessed_at, 0), captured_at, created_at) AS lru_ts
-            FROM media
-            WHERE kind = 'video' AND archived = 1 AND local_path IS NOT NULL AND local_path != ''
-            ORDER BY lru_ts ASC, captured_at ASC
-            """
-        ).fetchall()
-
-        total_bytes = 0
-        file_sizes: dict[str, int] = {}
-        for r in rows:
-            fp = DATA_DIR / r["local_path"]
-            sz = fp.stat().st_size if fp.exists() else int(r["local_size"] or 0)
-            file_sizes[r["id"]] = sz
-            total_bytes += sz
-
+        total_bytes, rows = _video_lru_candidates(conn)
         if total_bytes <= limit_bytes:
-            return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": total_bytes}
+            return {
+                "evicted": 0,
+                "freed_bytes": 0,
+                "remaining_bytes": total_bytes,
+                "skipped_last_copy": 0,
+            }
 
         for r in rows:
             if total_bytes <= limit_bytes:
                 break
-            if int(r["favorited"] or 0) == 1:
+            if int(r["favorited"] or 0) == 1 or r["id"] in leases:
                 continue
-            fp = DATA_DIR / r["local_path"]
-            sz = file_sizes.get(r["id"], 0)
+            if int(r["ps5_exists"] or 0) == 0:
+                skipped_last_copy += 1
+                continue
+            fp = r["_path"]
+            sz = r["_size"]
             if fp.exists():
                 try:
                     fp.unlink()
@@ -315,4 +368,9 @@ def enforce_video_cache_limit() -> dict:
             evicted_count += 1
             freed_bytes += sz
 
-    return {"evicted": evicted_count, "freed_bytes": freed_bytes, "remaining_bytes": total_bytes}
+    return {
+        "evicted": evicted_count,
+        "freed_bytes": freed_bytes,
+        "remaining_bytes": total_bytes,
+        "skipped_last_copy": skipped_last_copy,
+    }

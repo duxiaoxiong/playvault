@@ -62,6 +62,10 @@ class ConsoleProvider(ABC):
     def get_installed_apps(self) -> list[dict]:
         """Return installed game entries: [{'title_id': str, 'title_name': str}]."""
 
+    def scan_installed_apps(self) -> tuple[list[dict], bool]:
+        """Return (apps, scan_complete)."""
+        return self.get_installed_apps(), True
+
     @abstractmethod
     def get_activity(self) -> dict:
         """Return live/helper activity: {'titles': list[dict], 'current_title': str}."""
@@ -92,9 +96,17 @@ class ConsoleProvider(ABC):
     def list_screenshots(self) -> list[dict]:
         """List console screenshots: [{'path': str, 'size': int, 'mtime': int}]."""
 
+    def scan_screenshots(self) -> tuple[list[dict], bool]:
+        """Return (screenshots, scan_complete)."""
+        return self.list_screenshots(), True
+
     @abstractmethod
     def list_videos(self) -> list[dict]:
         """List console video clips: [{'path': str, 'size': int, 'mtime': int}]."""
+
+    def scan_videos(self) -> tuple[list[dict], bool]:
+        """Return (videos, scan_complete)."""
+        return self.list_videos(), True
 
     @abstractmethod
     def launch_app(self, title_id: str) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ftplib
+import json
 import os
 import posixpath
 import socket
@@ -16,7 +17,9 @@ from PIL import Image
 
 from backend import db as db_mod
 from backend import media as media_mod
+from backend import queries as queries_mod
 from backend.config import STORAGE_PROFILES
+from backend.providers.base import ProviderError
 from backend.providers.ftp_provider import FtpProvider, parse_unix_list_lines
 
 
@@ -450,6 +453,256 @@ class TestAdminPinAndEndpoints(unittest.TestCase):
                 self.assertEqual(r_white.status_code, 200)
                 self.assertEqual(r_white.json()["settings"]["ui_theme"], "ps5-white")
                 self.assertEqual(client.get("/api/status").json()["ui_theme"], "ps5-white")
+
+    def test_v24_cleanup_manifest_lite_exclusion_delete_and_range_416(self) -> None:
+        class _FakeProvider:
+            def __init__(self) -> None:
+                self.deleted: list[str] = []
+
+            def capabilities(self) -> dict:
+                return {"mode": "ftp", "launch": False, "delete_remote": True, "live_title": False, "activity_log": False}
+
+            def probe_online(self) -> bool:
+                return True
+
+            def delete_file(self, path: str, missing_ok: bool = False) -> None:
+                self.deleted.append(path)
+
+            def close(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_file = tmp / "pv.db"
+            ss_dir = tmp / "media" / "screenshots"
+            vid_dir = tmp / "media" / "videos"
+            th_dir = tmp / "media" / "thumbs"
+            as_dir = tmp / "assets"
+            for d in (ss_dir, vid_dir, th_dir, as_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            fake_cli = _FakeProvider()
+
+            with (
+                patch.object(main_mod, "DATA_DIR", tmp),
+                patch.object(main_mod, "DB_PATH", db_file),
+                patch.object(main_mod, "SCREENSHOTS_DIR", ss_dir),
+                patch.object(main_mod, "VIDEOS_DIR", vid_dir),
+                patch.object(main_mod, "THUMBS_DIR", th_dir),
+                patch.object(main_mod, "ASSETS_DIR", as_dir),
+                patch.object(db_mod, "DB_PATH", db_file),
+                patch.object(media_mod, "DATA_DIR", tmp),
+                patch.object(queries_mod, "DATA_DIR", tmp),
+                patch.object(main_mod, "ADMIN_PIN", "4242"),
+                patch.object(main_mod, "create_provider", return_value=fake_cli),
+            ):
+                db_mod.init_db()
+                (ss_dir / "lite.jpg").write_bytes(b"LITE_IMG")
+                (vid_dir / "full.mp4").write_bytes(b"0123456789ABCDEF")
+                with db_mod.db_session(write=True) as conn:
+                    conn.execute(
+                        "INSERT INTO games(title_id, name, is_installed, is_game) VALUES ('PPSA11111', 'Test Game', 1, 1)"
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO media(id, kind, title_id, filename, ps5_path, ps5_exists, ps5_size,
+                                          local_path, local_size, archive_quality, archived, captured_at, created_at)
+                        VALUES
+                        ('m_lite', 'screenshot', 'PPSA11111', 'lite.png', '/user/av/lite.png', 1, 5000,
+                         'media/screenshots/lite.jpg', 8, 'lite', 1, 1000, 1000),
+                        ('m_full', 'video', 'PPSA11111', 'full.mp4', '/user/av/full.mp4', 1, 16000,
+                         'media/videos/full.mp4', 16, 'full', 1, 2000, 2000),
+                        ('m_unarch', 'video', 'PPSA11111', 'unarch.mp4', '/user/av/unarch.mp4', 1, 9000,
+                         NULL, 0, 'full', 0, 3000, 3000)
+                        """
+                    )
+
+                client = TestClient(main_mod.app)
+                hdr = {"X-Admin-Pin": "4242"}
+
+                # Non-numeric Range returns 416
+                r_416 = client.get("/api/media/m_full/file", headers={"Range": "bytes=abc-def"})
+                self.assertEqual(r_416.status_code, 416)
+
+                # Cleanup preview excludes Lite compressed screenshot and locks manifest_id
+                r_prev = client.get("/api/storage/ps5-cleanup/preview?kind=all&older_than_days=0")
+                self.assertEqual(r_prev.status_code, 200)
+                pj = r_prev.json()
+                self.assertEqual(pj["count"], 1)
+                self.assertEqual(pj["excluded_lite"], 1)
+                self.assertTrue(pj["manifest_id"])
+
+                # Mismatched manifest_id yields 409
+                r_stale = client.post(
+                    "/api/storage/ps5-cleanup",
+                    json={"confirm": True, "kind": "all", "older_than_days": 0, "manifest_id": "stale-id"},
+                    headers=hdr,
+                )
+                self.assertEqual(r_stale.status_code, 409)
+
+                # Valid manifest deletes only m_full on PS5, never m_lite
+                r_exec = client.post(
+                    "/api/storage/ps5-cleanup",
+                    json={"confirm": True, "kind": "all", "older_than_days": 0, "manifest_id": pj["manifest_id"]},
+                    headers=hdr,
+                )
+                self.assertEqual(r_exec.status_code, 200)
+                self.assertEqual(r_exec.json()["deleted"], 1)
+                self.assertEqual(fake_cli.deleted, ["/user/av/full.mp4"])
+
+                # Unarchived DELETE?scope=ps5 deletes row cleanly (no zombie row)
+                r_del = client.delete("/api/media/m_unarch?scope=ps5", headers=hdr)
+                self.assertEqual(r_del.status_code, 200)
+                with db_mod.db_session() as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM media WHERE id = 'm_unarch'").fetchone())
+
+
+class TestFtpDeleteAndUserIsolation(unittest.TestCase):
+    def test_ftp_delete_550_failure_vs_missing_ok(self) -> None:
+        from unittest.mock import MagicMock
+
+        prov = FtpProvider("127.0.0.1", 2121)
+        fake_ftp = MagicMock()
+        fake_ftp.voidcmd.return_value = "200 OK"
+        fake_ftp.delete.side_effect = ftplib.error_perm("550 Delete forbidden")
+        prov._ftp = fake_ftp
+        with self.assertRaises(ProviderError):
+            prov.delete_file("/data/test.mp4")
+
+        fake_ftp.delete.side_effect = ftplib.error_perm("550 No such file or directory")
+        self.assertIsNone(prov._run_ftp(lambda ftp: ftp.delete("/data/missing.mp4"), missing_ok=True))
+
+    def test_lru_cache_never_evicts_nas_only_or_leased(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vdir = tmp / "media" / "videos"
+            vdir.mkdir(parents=True, exist_ok=True)
+            db_file = tmp / "pv.db"
+            (vdir / "nas_only.mp4").write_bytes(b"A" * 2_000_000)
+            (vdir / "leased.mp4").write_bytes(b"B" * 2_000_000)
+            (vdir / "evictable.mp4").write_bytes(b"C" * 2_000_000)
+
+            with (
+                patch.object(db_mod, "DB_PATH", db_file),
+                patch.object(media_mod, "DATA_DIR", tmp),
+            ):
+                db_mod.init_db()
+                with db_mod.db_session(write=True) as conn:
+                    db_mod.set_setting("video_cache_limit_mb", 3, conn=conn)
+                    conn.execute(
+                        """
+                        INSERT INTO media(id, kind, title_id, filename, ps5_path, ps5_exists, ps5_size,
+                                          local_path, local_size, archived, favorited, captured_at, last_accessed_at, created_at)
+                        VALUES
+                        ('m_nasonly', 'video', 'PPSA1', 'nas_only.mp4', '/user/av/1.mp4', 0, 2000000,
+                         'media/videos/nas_only.mp4', 2000000, 1, 0, 100, 100, 100),
+                        ('m_leased', 'video', 'PPSA1', 'leased.mp4', '/user/av/2.mp4', 1, 2000000,
+                         'media/videos/leased.mp4', 2000000, 1, 0, 200, 200, 200),
+                        ('m_evict', 'video', 'PPSA1', 'evictable.mp4', '/user/av/3.mp4', 1, 2000000,
+                         'media/videos/evictable.mp4', 2000000, 1, 0, 300, 300, 300)
+                        """
+                    )
+
+                res = media_mod.enforce_video_cache_limit(active_leases={"m_leased"})
+                self.assertEqual(res["evicted"], 1)
+                self.assertTrue((vdir / "nas_only.mp4").is_file())
+                self.assertTrue((vdir / "leased.mp4").is_file())
+                self.assertFalse((vdir / "evictable.mp4").is_file())
+
+    def test_user_scope_isolation_and_unlock_moment_correlation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_file = tmp / "pv.db"
+            (tmp / "media" / "screenshots").mkdir(parents=True, exist_ok=True)
+            (tmp / "media" / "videos").mkdir(parents=True, exist_ok=True)
+            (tmp / "media" / "screenshots" / "u1.jpg").write_bytes(b"SHOT")
+            (tmp / "media" / "videos" / "clip15.mp4").write_bytes(b"CLIP")
+            (tmp / "media" / "videos" / "long300.mp4").write_bytes(b"LONG")
+
+            with (
+                patch.object(db_mod, "DB_PATH", db_file),
+                patch.object(queries_mod, "DATA_DIR", tmp),
+            ):
+                db_mod.init_db()
+                earned_ts = 1_750_000_000
+                groups_json = json.dumps(
+                    [
+                        {"id": "0000", "name": "Base", "is_base": True, "icon_path": ""},
+                        {"id": "0001", "name": "DLC", "is_base": False, "icon_path": ""},
+                    ]
+                )
+                with db_mod.db_session(write=True) as conn:
+                    conn.execute(
+                        "INSERT INTO profile(uid, uid_hex, username) VALUES (101, '00000065', 'Alice'), (202, '000000ca', 'Bob')"
+                    )
+                    conn.execute(
+                        "INSERT INTO games(title_id, name, is_installed, is_game, trophy_set_id) VALUES ('PPSA99999', 'Odyssey', 1, 1, 'NPWR99999_00')"
+                    )
+                    conn.execute(
+                        "INSERT INTO user_games(uid, title_id, playtime_seconds, last_played_at) VALUES (101, 'PPSA99999', 7200, 1750000100), (202, 'PPSA99999', 300, 1750000050)"
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO trophy_sets(np_comm_id, title_id, name, groups_json, total_count, platinum_total, gold_total, silver_total, bronze_total)
+                        VALUES ('NPWR99999_00', 'PPSA99999', 'Odyssey', ?, 4, 1, 1, 0, 2)
+                        """,
+                        (groups_json,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO user_trophy_sets(uid, np_comm_id, total_count, earned_count, platinum_earned, platinum_total, gold_earned, gold_total, bronze_earned, bronze_total, progress_pct, last_earned_at)
+                        VALUES
+                        (101, 'NPWR99999_00', 4, 1, 0, 1, 1, 1, 0, 2, 75, ?),
+                        (202, 'NPWR99999_00', 4, 0, 0, 1, 0, 1, 0, 2, 0, 0)
+                        """,
+                        (earned_ts,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO trophies(np_comm_id, trophy_id, group_id, grade, hidden, name, detail)
+                        VALUES
+                        ('NPWR99999_00', 0, '0000', 'platinum', 0, 'Plat', 'All base'),
+                        ('NPWR99999_00', 1, '0000', 'gold', 0, 'Boss', 'Defeat boss'),
+                        ('NPWR99999_00', 2, '0001', 'bronze', 0, 'DLC Trial', 'Finish trial'),
+                        ('NPWR99999_00', 3, '0000', 'bronze', 0, 'Intro', 'Finish intro')
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO user_trophies(uid, np_comm_id, trophy_id, earned, earned_at, pinned)
+                        VALUES
+                        (101, 'NPWR99999_00', 0, 0, 0, 0),
+                        (101, 'NPWR99999_00', 1, 1, ?, 0),
+                        (101, 'NPWR99999_00', 2, 0, 0, 1),
+                        (101, 'NPWR99999_00', 3, 0, 0, 0)
+                        """,
+                        (earned_ts,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO media(id, kind, title_id, filename, ps5_path, ps5_exists, local_path, archived, captured_at, duration_sec, created_at)
+                        VALUES
+                        ('ms1', 'screenshot', 'PPSA99999', 'u1.jpg', '/user/av/u1.jpg', 1, 'media/screenshots/u1.jpg', 1, ?, 0, 1),
+                        ('mv15', 'video', 'PPSA99999', 'clip15.mp4', '/user/av/clip15.mp4', 1, 'media/videos/clip15.mp4', 1, ?, 15.0, 2),
+                        ('mv300', 'video', 'PPSA99999', 'long300.mp4', '/user/av/long300.mp4', 1, 'media/videos/long300.mp4', 1, ?, 300.0, 3)
+                        """,
+                        (earned_ts + 2, earned_ts + 95, earned_ts + 30),
+                    )
+
+                alice_games = queries_mod.query_games(101)
+                bob_games = queries_mod.query_games(202)
+                self.assertEqual(alice_games["total_playtime_seconds"], 7200)
+                self.assertEqual(bob_games["total_playtime_seconds"], 300)
+
+                alice_det = queries_mod.query_trophy_set_detail("NPWR99999_00", 101)
+                bob_det = queries_mod.query_trophy_set_detail("NPWR99999_00", 202)
+                # 90 / (90 + 15) = 85%
+                self.assertEqual(alice_det["set"]["base_progress_pct"], 85)
+                self.assertEqual(alice_det["set"]["remaining_to_platinum"], 1)
+                self.assertEqual(bob_det["set"]["earned_count"], 0)
+                gold_t = next(x for x in alice_det["trophies"] if x["trophy_id"] == 1)
+                self.assertEqual([m["id"] for m in gold_t["matched_media"]], ["ms1", "mv15"])
+                bob_gold_t = next(x for x in bob_det["trophies"] if x["trophy_id"] == 1)
+                self.assertEqual(bob_gold_t["matched_media"], [])
 
 
 if __name__ == "__main__":

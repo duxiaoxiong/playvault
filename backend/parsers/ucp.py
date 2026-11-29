@@ -112,13 +112,22 @@ def choose_language_candidates(
     return order
 
 
+def _normalize_group_id(raw: object) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return "0000"
+    if txt.isdigit():
+        return txt.zfill(4)
+    return txt
+
+
 def parse_ucp_and_extract_icons(
     ucp_path: Path,
     np_comm_id: str,
     assets_out_dir: Path,
     preferred_lang: str = "zh-Hans",
 ) -> dict:
-    """Parse trophy definitions/metadata from TROPHY.UCP and save PNG icons to assets_out_dir."""
+    """Parse trophy definitions, DLC groups, and icons from TROPHY.UCP."""
     archive = UcpArchive(ucp_path)
     conf_raw = archive.read_entry("tropconf.json")
     if not conf_raw:
@@ -138,17 +147,20 @@ def parse_ucp_and_extract_icons(
     )
 
     meta_json = None
+    chosen_lang = ""
     for lang in langs:
         raw = archive.read_entry(f"tropmeta_{lang}.json")
         if raw:
             meta_json = json.loads(raw.decode("utf-8"))
+            chosen_lang = lang
             break
     if meta_json is None:
-        for name in archive.entries:
+        for name in sorted(archive.entries):
             if name.startswith("tropmeta_") and name.endswith(".json"):
                 raw = archive.read_entry(name)
                 if raw:
                     meta_json = json.loads(raw.decode("utf-8"))
+                    chosen_lang = name[len("tropmeta_") : -len(".json")]
                     break
 
     metadata = (meta_json or {}).get("metadata") or {}
@@ -165,6 +177,14 @@ def parse_ucp_and_extract_icons(
                         alt_names.append(nm)
                 except Exception:
                     pass
+
+    group_names: dict[str, str] = {}
+    for gm in metadata.get("groupMetadata") or []:
+        gid = _normalize_group_id(gm.get("id"))
+        gname = str(gm.get("name") or "").strip()
+        if gname:
+            group_names[gid] = gname
+
     meta_by_id: dict[int, tuple[str, str]] = {}
     for item in metadata.get("trophyMetadata") or []:
         try:
@@ -191,6 +211,7 @@ def parse_ucp_and_extract_icons(
                     break
 
     trophies: list[dict] = []
+    seen_group_ids: list[str] = []
     for item in trophy_confs:
         try:
             tid = int(item.get("id"))
@@ -199,7 +220,15 @@ def parse_ucp_and_extract_icons(
         grade_code = str(item.get("grade") or "")[:1].upper()
         grade = _GRADE_MAP.get(grade_code, "unknown")
         hidden = bool(item.get("hidden"))
+        gid = _normalize_group_id(item.get("groupId"))
+        if gid not in seen_group_ids:
+            seen_group_ids.append(gid)
         t_name, t_detail = meta_by_id.get(tid, ("", ""))
+
+        target_value = ""
+        uc = item.get("unlockCondition")
+        if isinstance(uc, dict) and uc.get("progressive") and uc.get("targetValue") is not None:
+            target_value = str(uc.get("targetValue"))
 
         icon_name = f"trop{tid:04d}.png"
         icon_rel = ""
@@ -211,11 +240,47 @@ def parse_ucp_and_extract_icons(
         trophies.append(
             {
                 "trophy_id": tid,
+                "group_id": gid,
                 "grade": grade,
                 "hidden": hidden,
                 "name": t_name,
                 "detail": t_detail,
+                "target_value": target_value,
                 "icon_path": icon_rel,
+            }
+        )
+
+    for grp in conf.get("groups") or []:
+        if isinstance(grp, dict):
+            gid = _normalize_group_id(grp.get("id"))
+            if gid not in seen_group_ids:
+                seen_group_ids.append(gid)
+
+    seen_group_ids.sort(key=lambda g: (0 if g == "0000" else 1, g))
+    groups_out: list[dict] = []
+    for gid in seen_group_ids:
+        g_icon_rel = ""
+        if gid != "0000":
+            for lang in langs:
+                gbytes = archive.read_entry(f"gr{gid}_{lang}.png")
+                if gbytes:
+                    (assets_out_dir / f"gr{gid}.png").write_bytes(gbytes)
+                    g_icon_rel = f"trophies/{np_comm_id}/gr{gid}.png"
+                    break
+            if not g_icon_rel:
+                for name in sorted(archive.entries):
+                    if name.startswith(f"gr{gid}") and name.endswith(".png"):
+                        gbytes = archive.read_entry(name)
+                        if gbytes:
+                            (assets_out_dir / f"gr{gid}.png").write_bytes(gbytes)
+                            g_icon_rel = f"trophies/{np_comm_id}/gr{gid}.png"
+                            break
+        groups_out.append(
+            {
+                "id": gid,
+                "name": group_names.get(gid, ""),
+                "is_base": gid == "0000",
+                "icon_path": g_icon_rel or set_icon_rel,
             }
         )
 
@@ -223,6 +288,8 @@ def parse_ucp_and_extract_icons(
         "np_comm_id": np_comm_id,
         "name": set_name,
         "alt_names": alt_names,
+        "ucp_lang": chosen_lang,
+        "groups": groups_out,
         "icon_path": set_icon_rel,
         "trophies": trophies,
     }

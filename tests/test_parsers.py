@@ -206,6 +206,76 @@ class TestParsers(unittest.TestCase):
             corrupt.write_bytes(bytes(raw))
             self.assertFalse(verify_sqlite_integrity(corrupt))
 
+    def test_ucp_dlc_groups_and_target_value(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            files = {
+                "tropconf.json": json.dumps(
+                    {
+                        "defaultLanguage": "en-US",
+                        "groups": [{"id": "0001"}],
+                        "trophies": [
+                            {"id": "0", "grade": "P", "hidden": False},
+                            {
+                                "id": "1",
+                                "grade": "G",
+                                "hidden": False,
+                                "groupId": "0001",
+                                "unlockCondition": {"progressive": True, "targetValue": "50"},
+                            },
+                        ],
+                    }
+                ).encode(),
+                "tropmeta_zh-Hans.json": json.dumps(
+                    {
+                        "metadata": {
+                            "titleMetadata": {"name": "诸神黄昏"},
+                            "groupMetadata": [{"id": "0001", "name": "英灵殿 DLC"}],
+                            "trophyMetadata": [
+                                {"id": "0", "name": "白金", "detail": "主线全收集"},
+                                {"id": "1", "name": "勇者", "detail": "击败敌人"},
+                            ],
+                        }
+                    }
+                ).encode(),
+                "icon0_zh-Hans.png": b"\x89PNG\r\n\x1a\nSET",
+                "gr0001_zh-Hans.png": b"\x89PNG\r\n\x1a\nDLC",
+                "trop0000.png": b"\x89PNG\r\n\x1a\nT0",
+                "trop0001.png": b"\x89PNG\r\n\x1a\nT1",
+            }
+            count = len(files)
+            table_off = 0x60
+            data_off = table_off + count * 64
+            header = bytearray(table_off)
+            header[0:4] = struct.pack(">I", 0xB228C60A)
+            struct.pack_into(">II", header, 0x10, count, 64)
+
+            table = bytearray()
+            blobs = bytearray()
+            cur = data_off
+            for name, payload in files.items():
+                entry = bytearray(64)
+                nb = name.encode("ascii")
+                entry[: len(nb)] = nb
+                struct.pack_into(">QQ", entry, 32, cur, len(payload))
+                table += entry
+                blobs += payload
+                cur += len(payload)
+
+            ucp_path = tmp / "TROPHY.UCP"
+            ucp_path.write_bytes(bytes(header) + bytes(table) + bytes(blobs))
+            out_dir = tmp / "assets" / "trophies" / "NPWR22392_00"
+            parsed = parse_ucp_and_extract_icons(ucp_path, "NPWR22392_00", out_dir, "zh-Hans")
+
+            self.assertEqual(parsed["ucp_lang"], "zh-Hans")
+            self.assertEqual([g["id"] for g in parsed["groups"]], ["0000", "0001"])
+            self.assertEqual(parsed["groups"][1]["name"], "英灵殿 DLC")
+            self.assertEqual(parsed["groups"][1]["icon_path"], "trophies/NPWR22392_00/gr0001.png")
+            self.assertTrue((out_dir / "gr0001.png").is_file())
+            self.assertEqual(parsed["trophies"][0]["group_id"], "0000")
+            self.assertEqual(parsed["trophies"][1]["group_id"], "0001")
+            self.assertEqual(parsed["trophies"][1]["target_value"], "50")
+
 
 if __name__ == "__main__":
     unittest.main()
