@@ -75,7 +75,7 @@ function buildHeroStageHtml(g) {
           ${
             g.progress?.has_progress
               ? `<button type="button" class="btn-primary-ps ${g.progress_profile === "gta6" ? "btn-progress-gta6" : ""}" id="btn-hero-progress">
-                   ${uiIcons.compass} ${esc(
+                   ${uiIcons.progress} ${esc(
                      g.progress.story_pct !== null && g.progress.story_pct !== undefined
                        ? t("games.view_progress_pct", { pct: g.progress.story_pct })
                        : t("games.view_progress")

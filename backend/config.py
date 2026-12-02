@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 
 PORT = int(os.environ.get("PORT", "19120"))
 CONSOLE_ADDR = os.environ.get("CONSOLE", "").strip()

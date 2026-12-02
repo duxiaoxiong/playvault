@@ -565,7 +565,8 @@ body.is-progress-view .topbar {
   align-items: center;
   gap: 14px;
   overflow-x: auto;
-  padding: 10px 6px 14px;
+  padding: 14px 14px 20px;
+  margin: -4px -8px -6px;
   scrollbar-width: none;
   flex: 1;
 }
@@ -596,9 +597,9 @@ body.is-progress-view .topbar {
 }
 
 .game-tile.selected {
-  transform: scale(1.1);
+  transform: scale(1.08);
   border-color: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), 0 0 24px rgba(var(--ps-glow-rgb), 0.35);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5), 0 0 14px rgba(var(--ps-glow-rgb), 0.28);
   opacity: 1;
   z-index: 2;
 }
@@ -2231,7 +2232,7 @@ body.is-progress-view .topbar {
 
 [data-theme="ps5-white"] .game-tile.selected {
   border-color: var(--ps-glow);
-  box-shadow: 0 10px 26px rgba(0, 112, 209, 0.28), 0 0 0 2px rgba(0, 112, 209, 0.22);
+  box-shadow: 0 6px 16px rgba(0, 112, 209, 0.22), 0 0 0 2px rgba(0, 112, 209, 0.18);
 }
 
 [data-theme="ps5-white"] .media-card {
@@ -5809,6 +5810,23 @@ body.is-editorial-view .topbar {
   color: #0f172a;
 }
 
+[data-theme="ps5-white"] .lightbox-backdrop .icon-btn,
+[data-theme="ps5-white"] .lightbox-backdrop .btn-glass,
+[data-theme="ps5-white"] .lightbox-backdrop .lightbox-nav {
+  background: var(--surface);
+  border-color: var(--border);
+  color: #fff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-theme="ps5-white"] .lightbox-backdrop .icon-btn:hover:not(:disabled),
+  [data-theme="ps5-white"] .lightbox-backdrop .btn-glass:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--border-bright);
+    color: #fff;
+  }
+}
+
 .filter-pill,
 .grade-filter-chip,
 .trophy-row-action-btn,
@@ -5838,6 +5856,12 @@ body.is-editorial-view .topbar {
 .glass-select {
   border-radius: 6px;
   height: 36px;
+}
+
+select.glass-input,
+.glass-select {
+  padding: 0 10px;
+  line-height: 1.2;
 }
 
 [data-theme="ps5-white"] .glass-input,
@@ -6647,7 +6671,14 @@ body.is-editorial-view .glass-panel {
 .settings-row > :first-child { min-width: 0; }
 .conn-buttons { flex-wrap: wrap; }
 .conn-pair-code { margin: 8px 0; }
-.settings-select { width: min(52%, 13rem); min-width: 0; }
+.settings-select {
+  width: min(52%, 13rem);
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  line-height: 1.2;
+}
 
 /* PS4 trophy notice */
 /* PS4 trophy onboarding card + setup dialog */
