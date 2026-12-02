@@ -20,7 +20,9 @@ from backend import media as media_mod
 from backend import queries as queries_mod
 from backend.config import STORAGE_PROFILES
 from backend.providers.base import ProviderError
+from backend.providers.factory import create_provider, get_connection_config, normalize_save_root
 from backend.providers.ftp_provider import FtpProvider, parse_unix_list_lines
+from backend.save_sync import scan_ftp_saves
 
 
 class _MockFtpServer:
@@ -314,6 +316,57 @@ class TestFtpProvider(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             dead.list_dir("/")
         self.assertIn("circuit_open", str(ctx.exception))
+
+
+class TestStandaloneSaveSync(unittest.TestCase):
+    def test_legacy_settings_cannot_select_an_external_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.object(db_mod, "DB_PATH", Path(td) / "pv.db"):
+            db_mod.init_db()
+            db_mod.set_setting("provider", "ps5upload")
+            db_mod.set_setting("engine_url", "http://127.0.0.1:19113")
+            db_mod.set_setting("console_addr", "192.0.2.10")
+            cfg = get_connection_config()
+            self.assertEqual(cfg["provider"], "ftp")
+            self.assertNotIn("engine_url", cfg)
+            self.assertIsInstance(create_provider(), FtpProvider)
+        self.assertEqual(normalize_save_root("/exports/saves/"), "/exports/saves")
+        for path in ("/", "../saves", "/exports/../saves", "/exports\r\nNOOP"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                normalize_save_root(path)
+
+    def test_standalone_downloads_a_save_once_and_preserves_it_after_bad_export(self) -> None:
+        from test_gta6save import _build_synthetic_gta6_save
+
+        root = "/exports"
+        uid_hex = "00000007"
+        folder = f"{root}/{uid_hex}/PPSA38500"
+        valid_path = f"{folder}/SARC0003"
+        bad_path = f"{folder}/broken.zip"
+        backup = _build_synthetic_gta6_save()
+        srv = _MockFtpServer(
+            {valid_path: backup, bad_path: b"invalid ZIP"},
+            {folder: ["SARC0003", "broken.zip"]},
+            enable_mlsd=True,
+        )
+        self.addCleanup(srv.close)
+        cfg = {"ftp_save_root": root, "console_addr": "127.0.0.1", "ftp_port": srv.port}
+        cli = FtpProvider("127.0.0.1", srv.port, timeout=2.0)
+        self.addCleanup(cli.close)
+        with tempfile.TemporaryDirectory() as td, patch.object(db_mod, "DB_PATH", Path(td) / "pv.db"):
+            db_mod.init_db()
+            with patch.object(cli, "read_bytes", wraps=cli.read_bytes) as read:
+                result = scan_ftp_saves(cli, cfg, 7, uid_hex)
+                self.assertEqual(result["slots_updated"], 1)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertEqual(srv.files[valid_path], backup)
+                read.reset_mock()
+                result = scan_ftp_saves(cli, cfg, 7, uid_hex)
+                self.assertEqual(result["slots_updated"], 0)
+                read.assert_called_once_with(bad_path, max_bytes=len(srv.files[bad_path]))
+            with self.assertRaises(ProviderError):
+                scan_ftp_saves(cli, cfg, 8, uid_hex)
+            with db_mod.db_session() as conn:
+                self.assertEqual(conn.execute("SELECT uid,slot_name FROM user_game_saves").fetchone()[:], (7, "SARC0003"))
 
 
 class TestStorageProfilesAndMedia(unittest.TestCase):

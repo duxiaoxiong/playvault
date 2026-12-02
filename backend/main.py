@@ -18,7 +18,16 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
+from .ava1_status import (
+    cancel_pairing,
+    check_helper,
+    confirm_pairing,
+    forget_paired_console,
+    inspect_local_identity,
+    start_pairing,
+)
 from .config import (
     ADMIN_PIN,
     APP_NAME,
@@ -37,9 +46,12 @@ from .db import bump_data_rev, db_session, get_settings, init_db, set_setting
 from .media import enforce_video_cache_limit, preview_video_cache_eviction
 from .parsers.trophy_level import compute_trophy_level
 from .providers import ProviderError, create_provider, get_connection_config
+from .providers.ava1_provider import Ava1Provider
+from .providers.factory import normalize_save_root
 from .queries import (
     asset_url,
     cleanup_candidates,
+    query_game_progress,
     query_games,
     query_media_list,
     query_single_game,
@@ -47,6 +59,7 @@ from .queries import (
     query_trophy_set_detail,
     resolve_uid,
 )
+from .save_import import GTA6_TITLE_ID, MAX_IMPORT_BYTES, parse_import, store_save_snapshots
 from .sync import (
     active_media_lease_ids,
     background_loop,
@@ -54,15 +67,19 @@ from .sync import (
     get_live_state,
     media_item_lock,
     probe_console,
+    refresh_helper_status,
     request_follow_up_sync,
     run_sync,
+    save_scan_source,
+    scan_game_saves,
 )
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _AUTH_FAIL_LOCK = threading.Lock()
 _AUTH_FAILURES: dict[str, list[float]] = {}
 _MANIFEST_LOCK = threading.Lock()
-_CLEANUP_MANIFESTS: dict[str, tuple[float, str, list[str]]] = {}
+_CLEANUP_MANIFESTS: dict[str, tuple[float, str, int, dict[str, tuple[str, int, int]]]] = {}
+_SAVE_IMPORT_LOCK = threading.Lock()
 
 
 class PinVerifyReq(BaseModel):
@@ -88,13 +105,34 @@ class BatchDeleteReq(BaseModel):
 
 
 class ConnectionReq(BaseModel):
-    provider: Literal["ftp", "ps5upload"] = "ftp"
+    provider: Literal["ftp", "ava1"] | None = None
     console_addr: str = ""
     ftp_port: int = 2121
     ftp_user: str = "anonymous"
     ftp_pass: str | None = None
     clear_ftp_pass: bool = False
-    engine_url: str = ""
+    ftp_save_root: str | None = None
+    ava1_port: int | None = None
+
+
+class HelperCheckReq(BaseModel):
+    console_addr: str = ""
+    ava1_port: int = 9120
+
+
+class HelperPairStartReq(BaseModel):
+    console_addr: str = ""
+    ava1_port: int = 9120
+    console_key: str | None = None
+
+
+class HelperPairConfirmReq(BaseModel):
+    session_id: str
+    code: str
+
+
+class HelperPairCancelReq(BaseModel):
+    session_id: str | None = None
 
 
 class ProfileSelectReq(BaseModel):
@@ -248,7 +286,9 @@ def get_connection() -> dict:
         "ftp_port": cfg["ftp_port"],
         "ftp_user": cfg["ftp_user"],
         "has_ftp_pass": bool(cfg["ftp_pass"]),
-        "engine_url": cfg["engine_url"],
+        "ftp_save_root": cfg["ftp_save_root"],
+        "ava1_port": cfg["ava1_port"],
+        "helper_identity": inspect_local_identity(),
         "capabilities": caps,
     }
 
@@ -259,26 +299,97 @@ def update_connection(body: ConnectionReq, request: Request) -> dict:
     addr = body.console_addr.strip()
     if not addr:
         raise HTTPException(400, "请输入 PS5 IP 地址")
-    if body.provider == "ps5upload" and not body.engine_url.strip():
-        raise HTTPException(400, "PS5Upload 模式需要填写引擎地址")
+    try:
+        save_root = normalize_save_root(body.ftp_save_root) if body.ftp_save_root is not None else None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     ftp_port = max(1, min(65535, int(body.ftp_port or 2121)))
     ftp_user = body.ftp_user.strip() or "anonymous"
+    cfg = get_connection_config({"provider": body.provider, "ava1_port": body.ava1_port})
+    if cfg["provider"] == "ava1" and not cfg["ava1_port"]:
+        raise HTTPException(400, "AVA1 同步需要有效的助手端口")
     with db_session(write=True) as conn:
-        set_setting("provider", body.provider, conn=conn)
         set_setting("console_addr", addr, conn=conn)
+        if body.provider is not None:
+            set_setting("sync_provider", body.provider, conn=conn)
         set_setting("ftp_port", ftp_port, conn=conn)
         set_setting("ftp_user", ftp_user, conn=conn)
         if body.clear_ftp_pass:
             set_setting("ftp_pass", "", conn=conn)
         elif body.ftp_pass is not None:
             set_setting("ftp_pass", body.ftp_pass, conn=conn)
-        if body.engine_url.strip() or body.provider == "ftp":
-            set_setting("engine_url", body.engine_url.strip().rstrip("/"), conn=conn)
+        if save_root is not None:
+            set_setting("ftp_save_root", save_root, conn=conn)
+        if body.ava1_port is not None:
+            ava1_port = max(0, min(65535, int(body.ava1_port)))
+            set_setting("ava1_port", ava1_port, conn=conn)
         bump_data_rev(conn)
 
-    threading.Thread(target=lambda: (probe_console(), run_sync(trigger="manual")), daemon=True).start()
+    threading.Thread(
+        target=lambda: (probe_console(poll_helper=True), run_sync(trigger="manual")),
+        daemon=True,
+    ).start()
     return get_connection()
+
+
+@app.post("/api/helper/check")
+def helper_check_endpoint(body: HelperCheckReq, request: Request) -> dict:
+    if get_connection_config()["configured"]:
+        require_admin(request)
+    addr = body.console_addr.strip()
+    if not addr:
+        raise HTTPException(400, "请输入 PS5 IP 地址")
+    port = max(0, min(65535, int(body.ava1_port or 0)))
+    if port <= 0:
+        return {"state": "disabled", "reason": "disabled"}
+    res = check_helper(addr, port)
+    cfg = get_connection_config()
+    if cfg["console_addr"] == addr and cfg["ava1_port"] == port and res.get("state") != "disabled":
+        refresh_helper_status()
+    return res
+
+
+@app.post("/api/helper/pair/start")
+def helper_pair_start_endpoint(body: HelperPairStartReq, request: Request) -> dict:
+    require_admin(request)
+    addr = body.console_addr.strip()
+    if not addr:
+        raise HTTPException(400, "请输入 PS5 IP 地址")
+    port = max(0, min(65535, int(body.ava1_port or 0)))
+    if port <= 0:
+        raise HTTPException(400, "请输入有效的 AVA1 助手端口（通常为 9120）")
+    res = start_pairing(addr, port, console_key=body.console_key)
+    if res.get("state") == "paired":
+        cfg = get_connection_config()
+        if cfg["console_addr"] == addr and cfg["ava1_port"] == port:
+            res["helper"] = refresh_helper_status()
+    return res
+
+
+@app.post("/api/helper/pair/confirm")
+def helper_pair_confirm_endpoint(body: HelperPairConfirmReq, request: Request) -> dict:
+    require_admin(request)
+    res = confirm_pairing(body.session_id, body.code)
+    if res.get("state") == "paired":
+        cfg = get_connection_config()
+        if cfg["console_addr"] and cfg["ava1_port"] > 0:
+            res["helper"] = refresh_helper_status()
+    return res
+
+
+@app.post("/api/helper/pair/cancel")
+def helper_pair_cancel_endpoint(body: HelperPairCancelReq, request: Request) -> dict:
+    require_admin(request)
+    return cancel_pairing(body.session_id)
+
+
+@app.post("/api/helper/forget")
+def helper_forget_endpoint(request: Request) -> dict:
+    require_admin(request)
+    res = forget_paired_console()
+    refresh_helper_status()
+    return res
 
 
 @app.post("/api/connection/test")
@@ -287,12 +398,17 @@ def test_connection(body: ConnectionReq, request: Request) -> dict:
         require_admin(request)
     override = {
         "provider": body.provider,
+        "ava1_port": body.ava1_port,
         "console_addr": body.console_addr.strip(),
         "ftp_port": body.ftp_port,
         "ftp_user": body.ftp_user.strip() or "anonymous",
         "ftp_pass": "" if body.clear_ftp_pass else (body.ftp_pass if body.ftp_pass is not None else None),
-        "engine_url": body.engine_url.strip().rstrip("/"),
     }
+    if body.ftp_save_root is not None:
+        try:
+            override["ftp_save_root"] = normalize_save_root(body.ftp_save_root)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     cli = create_provider(override)
     try:
         return cli.test_connection()
@@ -360,6 +476,13 @@ def status(uid: int | None = Query(None)) -> dict:
     )
     media_map = {r["kind"]: int(r["c"]) for r in media_counts}
     cur_tid = live["current_title"]
+    helper = (
+        live["helper_status"]
+        if cfg["ava1_port"] > 0
+        and live["helper_status_host"] == cfg["console_addr"]
+        and int(live.get("helper_status_port") or 0) == cfg["ava1_port"]
+        else None
+    )
     last_ok_ts = int(last_ok_run["finished_at"]) if last_ok_run and last_ok_run["finished_at"] else int(live["last_sync_at"] or 0)
 
     return {
@@ -369,6 +492,8 @@ def status(uid: int | None = Query(None)) -> dict:
         "data_rev": int(settings.get("data_rev") or 1),
         "capabilities": caps,
         "online": live["online"],
+        "console_online": live["online"] or bool(helper and helper["state"] == "reachable"),
+        "helper": helper,
         "syncing": live["syncing"],
         "sync_stage": live.get("sync_stage", ""),
         "current_title": cur_tid,
@@ -484,6 +609,85 @@ def get_game(title_id: str, uid: int | None = Query(None)) -> dict:
     return res
 
 
+@app.get("/api/games/{title_id}/progress")
+def get_game_progress(title_id: str, uid: int | None = Query(None)) -> dict:
+    settings = get_settings()
+    with db_session() as conn:
+        prof_rows = [dict(r) for r in conn.execute("SELECT uid FROM profile ORDER BY uid ASC").fetchall()]
+    effective_uid = resolve_uid(uid, settings, prof_rows)
+    res = query_game_progress(title_id, effective_uid)
+    if not res:
+        raise HTTPException(404, "game not found")
+    cli = create_provider()
+    try:
+        res["capabilities"] = cli.capabilities()
+    finally:
+        cli.close()
+    res["capabilities"]["save_import"] = title_id == GTA6_TITLE_ID and any(
+        p["uid"] == effective_uid for p in prof_rows
+    )
+    cfg = get_connection_config()
+    res["capabilities"]["save_scan"] = res["capabilities"]["save_import"] and _save_scan_available(cfg)
+    return res
+
+
+def _save_scan_available(cfg: dict) -> bool:
+    return bool(save_scan_source(cfg))
+
+
+@app.post("/api/games/{title_id}/saves/import")
+async def import_saves_endpoint(title_id: str, request: Request, uid: int = Query(...)) -> dict:
+    require_admin(request)
+    if title_id != GTA6_TITLE_ID:
+        raise HTTPException(404, "Save import is not supported for this game.")
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "Choose a supported GTA VI save file.")
+    with db_session() as conn:
+        if not conn.execute("SELECT 1 FROM games WHERE title_id = ?", (title_id,)).fetchone():
+            raise HTTPException(404, "Game not found.")
+        if not conn.execute("SELECT 1 FROM profile WHERE uid = ?", (uid,)).fetchone():
+            raise HTTPException(404, "Profile not found.")
+    if not _SAVE_IMPORT_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "A save import is already in progress.")
+    try:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > MAX_IMPORT_BYTES:
+                raise HTTPException(413, "Save import is limited to 16 MiB.")
+            raw.extend(chunk)
+        try:
+            slots = await run_in_threadpool(parse_import, bytes(raw))
+        except ValueError as exc:
+            raise HTTPException(422, "No valid GTA VI story save could be imported.") from exc
+        changed = await run_in_threadpool(store_save_snapshots, uid, title_id, slots)
+        return {"slots_found": len(slots), "slots_updated": changed}
+    finally:
+        _SAVE_IMPORT_LOCK.release()
+
+
+@app.post("/api/games/{title_id}/saves/scan")
+def scan_saves_endpoint(title_id: str, request: Request, uid: int | None = Query(None)) -> dict:
+    require_admin(request)
+    cfg = get_connection_config()
+    if title_id != GTA6_TITLE_ID or not _save_scan_available(cfg):
+        raise HTTPException(400, "当前游戏或连接尚未配置存档同步")
+    settings = get_settings()
+    with db_session() as conn:
+        prof_rows = [dict(r) for r in conn.execute("SELECT uid FROM profile ORDER BY uid ASC").fetchall()]
+    if uid is not None and not any(p["uid"] == uid for p in prof_rows):
+        raise HTTPException(404, "PS5 档案不存在")
+    effective_uid = resolve_uid(uid, settings, prof_rows)
+    try:
+        return scan_game_saves(title_id, effective_uid)
+    except ProviderError as exc:
+        msg = str(exc)
+        if "关闭 GTA VI" in msg:
+            raise HTTPException(409, msg) from exc
+        if "离线" in msg:
+            raise HTTPException(503, msg) from exc
+        raise HTTPException(502, msg) from exc
+
+
 @app.post("/api/games/{title_id}/pin")
 def pin_game(title_id: str, body: PinToggleReq, request: Request, uid: int | None = Query(None)) -> dict:
     require_admin(request)
@@ -521,9 +725,9 @@ def launch_game(title_id: str, request: Request) -> dict:
     cli = create_provider()
     try:
         if not cli.capabilities().get("launch"):
-            raise HTTPException(400, "当前为纯 FTP 模式，不支持远程启动游戏")
+            raise HTTPException(501, "当前主机连接不提供远程启动")
         if not cli.probe_online():
-            raise HTTPException(503, "PS5 当前离线或未加载 helper")
+            raise HTTPException(503, "PS5 当前离线")
         res = cli.launch_app(title_id)
         return {"ok": True, "title_id": title_id, "result": res}
     except ProviderError as exc:
@@ -649,6 +853,13 @@ def batch_favorite(body: BatchFavoriteReq, request: Request) -> dict:
     return {"updated": int(res.rowcount or 0), "favorited": body.favorited}
 
 
+def _delete_console_capture(cli, row) -> None:
+    if isinstance(cli, Ava1Provider):
+        cli.delete_file(row["ps5_path"], expected_size=int(row["ps5_size"] or 0))
+    else:
+        cli.delete_file(row["ps5_path"])
+
+
 def _delete_single_media_item(media_id: str, scope: str, cli=None) -> tuple[bool, str]:
     """Delete one media item under per-media lock; return (deleted_ok, error_msg)."""
     with media_item_lock(media_id):
@@ -664,7 +875,7 @@ def _delete_single_media_item(media_id: str, scope: str, cli=None) -> tuple[bool
             try:
                 if not pcli.probe_online():
                     return False, "PS5 当前离线，无法删除主机上的原文件"
-                pcli.delete_file(item["ps5_path"])
+                _delete_console_capture(pcli, item)
             except ProviderError as exc:
                 return False, str(exc)
             finally:
@@ -750,6 +961,37 @@ def delete_media(
     return {"ok": True, "id": media_id, "scope": scope}
 
 
+_GAME_ASSET_BUCKETS = {"characters", "weapons", "vehicles"}
+_GAME_ASSET_EXT_MIME = {
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+}
+
+
+@app.get("/api/game-assets/{title_id}/{bucket}/{filename}")
+def get_game_asset(title_id: str, bucket: str, filename: str) -> Response:
+    """Serve optional locally-installed game compendium assets from DATA_DIR/game_assets."""
+    tid = title_id.strip().upper()
+    if not re.match(r"^(PPSA|CUSA)\d{5}$", tid):
+        raise HTTPException(400, "invalid title_id")
+    if bucket not in _GAME_ASSET_BUCKETS:
+        raise HTTPException(404, "asset bucket not found")
+    if not re.match(r"^[A-Za-z0-9._-]+$", filename) or ".." in filename:
+        raise HTTPException(400, "invalid filename")
+    ext = Path(filename).suffix.lower()
+    mime = _GAME_ASSET_EXT_MIME.get(ext)
+    if not mime:
+        raise HTTPException(404, "unsupported asset type")
+    root = (DATA_DIR / "game_assets" / tid / bucket).resolve()
+    fp = (root / filename).resolve()
+    if not _is_under_dir(fp, root) or not fp.is_file():
+        raise HTTPException(404, "asset not found")
+    return FileResponse(fp, media_type=mime, headers={"Cache-Control": "public, max-age=604800"})
+
+
 @app.get("/api/media/{media_id}/thumb")
 def get_media_thumb(media_id: str) -> Response:
     with db_session() as conn:
@@ -769,7 +1011,7 @@ def _resolve_media_file(media_id: str) -> tuple[dict, Path]:
         raise HTTPException(404, "media not found")
     item = dict(row)
     if int(item.get("deleted_from_nas") or 0) == 1:
-        raise HTTPException(404, "media removed from NAS")
+        raise HTTPException(404, "archived copy was deleted")
 
     local_rel = item.get("local_path")
     if local_rel:
@@ -1008,9 +1250,11 @@ def preview_ps5_cleanup(
     manifest_id = uuid.uuid4().hex[:16]
     now = time.time()
     with _MANIFEST_LOCK:
-        for k in [mid for mid, (ts, _, _) in _CLEANUP_MANIFESTS.items() if now - ts > 900]:
+        for k in [mid for mid, entry in _CLEANUP_MANIFESTS.items() if now - entry[0] > 900]:
             _CLEANUP_MANIFESTS.pop(k, None)
-        _CLEANUP_MANIFESTS[manifest_id] = (now, kind, [c["id"] for c in candidates])
+        _CLEANUP_MANIFESTS[manifest_id] = (now, kind, older_than_days, {
+            c["id"]: (c["ps5_path"], c["ps5_size"], c["captured_at"]) for c in candidates
+        })
 
     return {
         "manifest_id": manifest_id,
@@ -1031,18 +1275,15 @@ def execute_ps5_cleanup(body: CleanupReq, request: Request) -> dict:
     if not body.confirm:
         raise HTTPException(400, "请先确认后再删除 PS5 上的已归档文件")
 
-    manifest_ids: set[str] | None = None
-    if body.manifest_id:
-        with _MANIFEST_LOCK:
-            entry = _CLEANUP_MANIFESTS.pop(body.manifest_id, None)
-        if not entry or (time.time() - entry[0]) > 900:
-            raise HTTPException(409, "清理预览清单已过期，请重新预览")
-        manifest_ids = set(entry[2])
+    with _MANIFEST_LOCK:
+        entry = _CLEANUP_MANIFESTS.pop(body.manifest_id, None)
+    if not entry or (time.time() - entry[0]) > 900 or entry[1:3] != (body.kind, body.older_than_days):
+        raise HTTPException(409, "清理预览清单已过期或条件不同，请重新预览")
+    manifest = entry[3]
 
     with db_session() as conn:
         candidates, _ = cleanup_candidates(conn, body.kind, body.older_than_days)
-    if manifest_ids is not None:
-        candidates = [c for c in candidates if c["id"] in manifest_ids]
+    candidates = [c for c in candidates if c["id"] in manifest]
     if not candidates:
         return {"deleted": 0, "freed_bytes": 0, "errors": [], "skipped": 0}
 
@@ -1060,19 +1301,24 @@ def execute_ps5_cleanup(body: CleanupReq, request: Request) -> dict:
             with media_item_lock(mid):
                 with db_session() as conn:
                     latest = conn.execute("SELECT * FROM media WHERE id = ?", (mid,)).fetchone()
+                local = (DATA_DIR / latest["local_path"]) if latest and latest["local_path"] else None
                 if (
                     not latest
                     or not latest["ps5_exists"]
                     or not latest["archived"]
                     or latest["deleted_from_nas"]
                     or (latest["archive_quality"] or "full") != "full"
-                    or not latest["local_path"]
-                    or not (DATA_DIR / latest["local_path"]).is_file()
+                    or (latest["ps5_path"], latest["ps5_size"], latest["captured_at"]) != manifest[mid]
+                    or local is None
+                    or not local.is_file()
                 ):
                     skipped += 1
                     continue
                 try:
-                    cli.delete_file(latest["ps5_path"])
+                    if local.stat().st_size != int(latest["local_size"] or 0):
+                        skipped += 1
+                        continue
+                    _delete_console_capture(cli, latest)
                     with db_session(write=True) as conn:
                         conn.execute(
                             "UPDATE media SET ps5_exists = 0, updated_at = ? WHERE id = ?",

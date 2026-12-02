@@ -226,9 +226,13 @@ def parse_ucp_and_extract_icons(
         t_name, t_detail = meta_by_id.get(tid, ("", ""))
 
         target_value = ""
+        uds_stat_id = ""
         uc = item.get("unlockCondition")
-        if isinstance(uc, dict) and uc.get("progressive") and uc.get("targetValue") is not None:
-            target_value = str(uc.get("targetValue"))
+        if isinstance(uc, dict):
+            if uc.get("progressive") and uc.get("targetValue") is not None:
+                target_value = str(uc.get("targetValue"))
+            if uc.get("udsStatId") is not None:
+                uds_stat_id = str(uc.get("udsStatId")).strip()
 
         icon_name = f"trop{tid:04d}.png"
         icon_rel = ""
@@ -246,6 +250,7 @@ def parse_ucp_and_extract_icons(
                 "name": t_name,
                 "detail": t_detail,
                 "target_value": target_value,
+                "uds_stat_id": uds_stat_id,
                 "icon_path": icon_rel,
             }
         )

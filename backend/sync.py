@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from .ava1_status import read_helper_status
 from .config import (
     ASSETS_DIR,
     DATA_DIR,
@@ -40,15 +41,20 @@ from .media import (
     repair_archived_videos,
 )
 from .parsers.appdb import parse_appdb, verify_sqlite_integrity
+from .save_import import GTA6_TITLE_ID
+from .save_sync import engine_save_export_enabled, scan_engine_saves, scan_ftp_saves, scan_helper_saves
 from .parsers.npbind import parse_npbind
 from .parsers.t2pd import parse_trophy_states
 from .parsers.trophy_level import game_progress_pct
 from .parsers.ucp import parse_ucp_and_extract_icons
+from .parsers.uds import parse_uds_events, parse_uds_stats
 from .providers import ConsoleProvider, ProviderError, create_provider, get_connection_config
+from .providers.ava1_provider import Ava1Provider
 
 _TITLE_IN_PATH_RE = re.compile(r"/(PPSA\d{5}|CUSA\d{5})/")
 _NPWR_DIR_RE = re.compile(r"^NPWR\d{5}_\d{2}$")
-_UCP_PARSE_VER = 2
+_UDS_EVENT_DIR_RE = re.compile(r"^(PPSA\d{5}|CUSA\d{5})_\d{2}$")
+_UCP_PARSE_VER = 3
 
 _sync_lock = threading.Lock()
 _live_lock = threading.Lock()
@@ -59,6 +65,9 @@ _pending_resync_flag = False
 
 _live_state: dict = {
     "online": False,
+    "helper_status": None,
+    "helper_status_host": "",
+    "helper_status_port": 0,
     "current_title": "",
     "syncing": False,
     "sync_stage": "",
@@ -157,8 +166,21 @@ def _lookup_title_cached(cli: ConsoleProvider, tid: str, now: int) -> str:
     return ""
 
 
-def probe_console(provider: ConsoleProvider | None = None) -> dict:
-    """Lightweight status check for PS5 online status and currently running game."""
+def refresh_helper_status() -> dict | None:
+    return _poll_helper(get_connection_config())
+
+
+def _poll_helper(cfg: dict, *, include_titles: bool = False) -> dict | None:
+    host = cfg["console_addr"]
+    port = cfg["ava1_port"]
+    st = read_helper_status(host, port=port, include_titles=include_titles)
+    public_status = {k: v for k, v in st.items() if k != "titles"} if st else None
+    _set_live(helper_status=public_status, helper_status_host=host, helper_status_port=port)
+    return st
+
+
+def probe_console(provider: ConsoleProvider | None = None, *, poll_helper: bool = False) -> dict:
+    """Check the selected connection used for library sync."""
     cfg = get_connection_config()
     now = int(time.time())
     if not cfg["configured"]:
@@ -168,18 +190,29 @@ def probe_console(provider: ConsoleProvider | None = None) -> dict:
     own_provider = provider is None
     cli = provider or create_provider()
     try:
-        if not cli.probe_online():
+        direct = isinstance(cli, Ava1Provider)
+        status = {}
+        if direct or poll_helper:
+            status = _poll_helper(cfg, include_titles=direct) or {}
+        online = status.get("state") == "reachable" if direct else cli.probe_online()
+        if not online:
             _set_live(online=False, current_title="", last_probe_at=now)
             return {"online": False, "current_title": "", "configured": True}
         current_title = ""
+        ended_titles: set[str] = set()
         if cli.capabilities().get("activity"):
             try:
-                act = cli.get_activity()
+                act = cli.activity_from_status(status) if direct else cli.get_activity()
                 current_title = str(act.get("current_title") or "")
+                ended_titles = {
+                    row["title_id"] for row in act.get("titles", [])
+                    if isinstance(row.get("title_id"), str) and row.get("session_active") is False
+                }
             except ProviderError:
                 pass
         _set_live(online=True, current_title=current_title, last_probe_at=now)
-        return {"online": True, "current_title": current_title, "configured": True}
+        return {"online": True, "current_title": current_title, "configured": True,
+                "ended_titles": ended_titles}
     finally:
         if own_provider:
             cli.close()
@@ -209,7 +242,10 @@ def _sync_profiles(cli: ConsoleProvider, now: int) -> tuple[int | None, str]:
         avatar_file = PROFILE_ASSETS_DIR / f"{uid_hex}.png"
         if avatar_bytes:
             PROFILE_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-            avatar_file.write_bytes(avatar_bytes)
+            if not avatar_file.is_file() or avatar_file.read_bytes() != avatar_bytes:
+                temp = avatar_file.with_suffix(".png.part")
+                temp.write_bytes(avatar_bytes)
+                temp.replace(avatar_file)
             avatar_rel = f"profile/{uid_hex}.png"
         elif avatar_file.exists():
             avatar_rel = f"profile/{uid_hex}.png"
@@ -272,6 +308,11 @@ def _sync_games_and_assets(
     current_title = str(act_data.get("current_title") or "")
     _set_live(current_title=current_title)
     activity_map: dict[str, dict] = {}
+    if cli.provider_name == "ava1":
+        with db_session() as conn:
+            if uid is None or conn.execute("SELECT COUNT(*) FROM profile").fetchone()[0] != 1:
+                # The assistant reports console-wide history, without a user ID.
+                act_data = {"titles": []}
     for row in act_data.get("titles") or []:
         tid = str(row.get("title_id") or "")
         if tid.startswith(("PPSA", "CUSA")):
@@ -285,13 +326,14 @@ def _sync_games_and_assets(
             for r in conn.execute("SELECT * FROM user_games WHERE uid = ?", (effective_uid,)).fetchall()
         }
 
-    # Check app.db mtime/size per uid so switching users parses their tbl_iconinfo cleanly
+    # Check app.db mtime/size per uid so unchanged files are not transferred again.
     appdb_map: dict[str, dict] = {}
     mms_entries: dict[str, dict] = {}
     appdb_sig = ""
     sig_key = f"appdb_sig_{effective_uid}"
     try:
-        mms_entries = {e["name"]: e for e in cli.list_dir("/system_data/priv/mms")}
+        if cli.capabilities().get("appdb", True):
+            mms_entries = {e["name"]: e for e in cli.list_appdb_files()}
         db_e = mms_entries.get("app.db")
         if db_e:
             wal_e = mms_entries.get("app.db-wal")
@@ -301,14 +343,16 @@ def _sync_games_and_assets(
                 f"{wal_e.get('mtime', 0) if wal_e else 0}:{wal_e.get('size', 0) if wal_e else 0}:"
                 f"{shm_e.get('mtime', 0) if shm_e else 0}"
             )
-    except ProviderError:
+    except ProviderError as exc:
         mms_entries = {}
+        if cli.provider_name == "ava1":
+            summary["warnings"].append(f"app.db metadata: {exc}")
 
     prev_sig = get_settings().get(sig_key, "")
     new_appdb_sig = ""
     if appdb_sig and appdb_sig == prev_sig and existing_user_rows:
         summary["appdb_pulled"] = False
-    else:
+    elif cli.capabilities().get("appdb", True) and (cli.provider_name != "ava1" or "app.db" in mms_entries):
         tmp_db_dir = DATA_DIR / "tmp_sync" / uuid.uuid4().hex[:10]
         tmp_db_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -326,7 +370,12 @@ def _sync_games_and_assets(
                         timeout_sec=15.0,
                     )
                 except ProviderError:
-                    pass
+                    if cli.provider_name == "ava1" and ext == "-wal" and entry and entry.get("size"):
+                        raise
+            if cli.provider_name == "ava1":
+                after = {e["name"]: e for e in cli.list_appdb_files()}
+                if any(after.get(name) != mms_entries.get(name) for name in ("app.db", "app.db-wal")):
+                    raise ProviderError("PS5 playtime database changed during transfer; will retry on the next sync")
             if not verify_sqlite_integrity(local_appdb):
                 raise RuntimeError("app.db integrity check failed")
             appdb_map = parse_appdb(local_appdb, uid=uid)
@@ -684,8 +733,8 @@ def _sync_trophies(
                 for t in parsed_ucp["trophies"]:
                     conn.execute(
                         """
-                        INSERT INTO trophies(np_comm_id, trophy_id, group_id, grade, hidden, name, detail, target_value, icon_path)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO trophies(np_comm_id, trophy_id, group_id, grade, hidden, name, detail, target_value, uds_stat_id, icon_path)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(np_comm_id, trophy_id) DO UPDATE SET
                             group_id = excluded.group_id,
                             grade = excluded.grade,
@@ -693,6 +742,7 @@ def _sync_trophies(
                             name = excluded.name,
                             detail = excluded.detail,
                             target_value = excluded.target_value,
+                            uds_stat_id = excluded.uds_stat_id,
                             icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophies.icon_path END
                         """,
                         (
@@ -704,6 +754,7 @@ def _sync_trophies(
                             t["name"],
                             t["detail"],
                             t.get("target_value", ""),
+                            t.get("uds_stat_id", ""),
                             t["icon_path"],
                         ),
                     )
@@ -870,7 +921,286 @@ def _sync_trophies(
             )
 
 
+def _read_console_file_bytes(cli: ConsoleProvider, remote_path: str, size_hint: int = 0) -> bytes | None:
+    """Read a console file into memory; use read_bytes for small files and download_file for larger ones."""
+    if 0 < size_hint <= 220 * 1024:
+        raw = cli.read_bytes(remote_path, max_bytes=256 * 1024)
+        if raw and len(raw) >= size_hint:
+            return raw
+    tmp_file = DATA_DIR / "tmp_sync" / f"uds_{uuid.uuid4().hex[:8]}.dat"
+    try:
+        cli.download_file(remote_path, tmp_file, unsafe_read=False, timeout_sec=60.0)
+        return tmp_file.read_bytes()
+    except Exception:
+        if size_hint <= 256 * 1024:
+            return cli.read_bytes(remote_path, max_bytes=256 * 1024)
+        return None
+    finally:
+        tmp_file.unlink(missing_ok=True)
+
+
+def _sync_uds_progress(
+    cli: ConsoleProvider,
+    uid: int | None,
+    uid_hex: str,
+    now: int,
+    summary: dict,
+) -> None:
+    """Read-only sync of PS5 np_uds events.dat and stats.dat."""
+    if not uid_hex:
+        return
+    effective_uid = int(uid) if uid is not None else 0
+    events_root = f"/user/home/{uid_hex}/np_uds/nobackup/events"
+    stats_root = f"/user/home/{uid_hex}/np_uds/nobackup/stats"
+
+    events_dirs: dict[str, str] = {}
+    try:
+        for e in cli.list_dir(events_root):
+            nm = str(e.get("name") or "")
+            m = _UDS_EVENT_DIR_RE.match(nm)
+            if e.get("kind") == "dir" and m:
+                events_dirs[m.group(1)] = f"{events_root}/{nm}"
+    except ProviderError:
+        pass
+
+    stats_dirs: dict[str, str] = {}
+    try:
+        for e in cli.list_dir(stats_root):
+            nm = str(e.get("name") or "")
+            if e.get("kind") == "dir" and _NPWR_DIR_RE.match(nm):
+                stats_dirs[nm] = f"{stats_root}/{nm}"
+    except ProviderError:
+        pass
+
+    if not events_dirs and not stats_dirs:
+        return
+
+    with db_session() as conn:
+        tsets = [dict(r) for r in conn.execute("SELECT np_comm_id, title_id FROM trophy_sets").fetchall()]
+        games = [dict(r) for r in conn.execute("SELECT title_id, trophy_set_id FROM games").fetchall()]
+        existing_prog = {
+            r["title_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM user_game_progress WHERE uid = ?", (effective_uid,)).fetchall()
+        }
+
+    np_by_tid: dict[str, str] = {}
+    tid_by_np: dict[str, str] = {}
+    for g in games:
+        if g.get("trophy_set_id"):
+            np_by_tid[g["title_id"]] = g["trophy_set_id"]
+            tid_by_np.setdefault(g["trophy_set_id"], g["title_id"])
+    for ts in tsets:
+        if ts.get("title_id"):
+            np_by_tid.setdefault(ts["title_id"], ts["np_comm_id"])
+            tid_by_np[ts["np_comm_id"]] = ts["title_id"]
+
+    # Build unified targets keyed by title_id (fallback np_comm_id if unlinked)
+    targets: dict[str, tuple[str, str]] = {}
+    for tid, ev_dir in events_dirs.items():
+        targets[tid] = (ev_dir, np_by_tid.get(tid, ""))
+    for np_id in stats_dirs:
+        tid = tid_by_np.get(np_id)
+        if tid:
+            ev_dir, _ = targets.get(tid, ("", ""))
+            targets[tid] = (ev_dir, np_id)
+
+    for tid, (ev_dir, np_id) in targets.items():
+        ev_meta = None
+        if ev_dir:
+            try:
+                ev_entries = {e["name"]: e for e in cli.list_dir(ev_dir)}
+                ev_meta = ev_entries.get("events.dat")
+            except ProviderError:
+                ev_meta = None
+
+        st_meta = None
+        st_dir = stats_dirs.get(np_id, "") if np_id else ""
+        if st_dir:
+            try:
+                st_entries = {e["name"]: e for e in cli.list_dir(st_dir)}
+                st_meta = st_entries.get("stats.dat")
+            except ProviderError:
+                st_meta = None
+
+        if not ev_meta and not st_meta:
+            continue
+
+        ev_mtime = int((ev_meta or {}).get("mtime") or 0)
+        ev_size = int((ev_meta or {}).get("size") or 0)
+        st_mtime = int((st_meta or {}).get("mtime") or 0)
+        st_size = int((st_meta or {}).get("size") or 0)
+
+        prev = existing_prog.get(tid)
+        ev_changed = bool(ev_meta) and (
+            prev is None
+            or int(prev.get("events_mtime") or 0) != ev_mtime
+            or int(prev.get("events_size") or 0) != ev_size
+        )
+        st_changed = bool(st_meta) and (
+            prev is None
+            or int(prev.get("stats_mtime") or 0) != st_mtime
+            or int(prev.get("stats_size") or 0) != st_size
+        )
+        if not ev_changed and not st_changed:
+            continue
+
+        main_stats: dict = {}
+        event_count = int((prev or {}).get("event_count") or 0)
+        ev_trophy_prog: dict[int, dict] = {}
+        if prev and prev.get("main_stats_json"):
+            try:
+                main_stats = json.loads(prev["main_stats_json"])
+            except json.JSONDecodeError:
+                main_stats = {}
+
+        if ev_changed and ev_dir:
+            raw_ev = _read_console_file_bytes(cli, f"{ev_dir}/events.dat", size_hint=ev_size)
+            if raw_ev:
+                try:
+                    parsed_ev = parse_uds_events(raw_ev)
+                    main_stats = parsed_ev.get("main_stats") or {}
+                    event_count = int(parsed_ev.get("event_count") or 0)
+                    ev_trophy_prog = parsed_ev.get("trophy_progress") or {}
+                except Exception as exc:
+                    summary["warnings"].append(f"UDS events {tid}: {exc}")
+
+        uds_stats: dict[str, dict] = {}
+        if prev and prev.get("uds_stats_json"):
+            try:
+                uds_stats = json.loads(prev["uds_stats_json"])
+            except json.JSONDecodeError:
+                uds_stats = {}
+
+        if st_changed and st_dir:
+            raw_st = _read_console_file_bytes(cli, f"{st_dir}/stats.dat", size_hint=st_size)
+            if raw_st:
+                try:
+                    parsed_st = parse_uds_stats(raw_st)
+                    uds_stats = {str(k): v for k, v in (parsed_st.get("stats") or {}).items()}
+                except Exception as exc:
+                    summary["warnings"].append(f"UDS stats {np_id}: {exc}")
+
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO user_game_progress(
+                    uid, title_id, np_comm_id, events_mtime, events_size,
+                    stats_mtime, stats_size, main_stats_json, uds_stats_json,
+                    event_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid, title_id) DO UPDATE SET
+                    np_comm_id = CASE WHEN excluded.np_comm_id != '' THEN excluded.np_comm_id ELSE user_game_progress.np_comm_id END,
+                    events_mtime = excluded.events_mtime,
+                    events_size = excluded.events_size,
+                    stats_mtime = excluded.stats_mtime,
+                    stats_size = excluded.stats_size,
+                    main_stats_json = excluded.main_stats_json,
+                    uds_stats_json = excluded.uds_stats_json,
+                    event_count = excluded.event_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    effective_uid,
+                    tid,
+                    np_id,
+                    ev_mtime,
+                    ev_size,
+                    st_mtime,
+                    st_size,
+                    json.dumps(main_stats, ensure_ascii=False),
+                    json.dumps(uds_stats, ensure_ascii=False),
+                    event_count,
+                    now,
+                ),
+            )
+
+            # Backfill per-trophy progress into user_trophies from both stats.dat (uds_stat_id) and events.dat
+            if np_id:
+                t_defs = conn.execute(
+                    "SELECT trophy_id, uds_stat_id FROM trophies WHERE np_comm_id = ?", (np_id,)
+                ).fetchall()
+                for td in t_defs:
+                    t_id = int(td["trophy_id"])
+                    sid = str(td["uds_stat_id"] or "").strip()
+                    pval = None
+                    pts = 0
+                    if sid and sid in uds_stats:
+                        st_v = uds_stats[sid].get("value")
+                        if isinstance(st_v, (int, float)):
+                            pval = int(st_v)
+                            pts = int(uds_stats[sid].get("updated_at") or 0)
+                    if t_id in ev_trophy_prog:
+                        ev_p = ev_trophy_prog[t_id]
+                        if pval is None or int(ev_p.get("updated_at") or 0) > pts:
+                            pval = int(ev_p["value"])
+                            pts = int(ev_p.get("updated_at") or 0)
+                    if pval is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO user_trophies(uid, np_comm_id, trophy_id, progress_value, progress_updated_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(uid, np_comm_id, trophy_id) DO UPDATE SET
+                                progress_value = excluded.progress_value,
+                                progress_updated_at = excluded.progress_updated_at
+                            """,
+                            (effective_uid, np_id, t_id, pval, pts),
+                        )
+
+        summary["uds_synced"] = summary.get("uds_synced", 0) + 1
+
+
+def save_scan_source(cfg: dict) -> str:
+    if cfg["provider"] == "ftp":
+        return "ftp" if cfg["ftp_save_root"] else ""
+    if cfg["provider"] != "ava1":
+        return ""
+    with _live_lock:
+        status = _live_state.get("helper_status") or {}
+        if (
+            _live_state["helper_status_host"] == cfg["console_addr"]
+            and _live_state["helper_status_port"] == cfg.get("ava1_port")
+            and status.get("state") == "reachable"
+            and "save_snapshot_v1" in status
+        ):
+            if status["save_snapshot_v1"] is True:
+                return "helper"
+            if status["save_snapshot_v1"] is None:
+                return ""  # Do not use the legacy path after an inconclusive capability check.
+    return "engine" if engine_save_export_enabled() else ""
+
+
+def _scan_saves(source: str, cli: ConsoleProvider, cfg: dict, uid: int, uid_hex: str) -> dict:
+    if source == "helper":
+        # A failed direct export must never retry through the legacy mount path.
+        return scan_helper_saves(cfg, uid, uid_hex)
+    if source == "engine":
+        return scan_engine_saves(cli, uid, uid_hex, cfg["console_addr"])
+    if source == "ftp":
+        return scan_ftp_saves(cli, cfg, uid, uid_hex)
+    raise ProviderError("当前连接尚未配置存档导出")
+
+
+def scan_game_saves(title_id: str, uid: int) -> dict:
+    if title_id != GTA6_TITLE_ID:
+        raise ProviderError("当前游戏不支持存档刷新")
+    with db_session() as conn:
+        prof = conn.execute("SELECT uid_hex FROM profile WHERE uid = ?", (uid,)).fetchone()
+    if not prof:
+        raise ProviderError("请先同步 PS5 用户档案")
+    cfg = get_connection_config()
+    cli = create_provider(cfg)
+    try:
+        direct = isinstance(cli, Ava1Provider)
+        online = (_poll_helper(cfg) or {}).get("state") == "reachable" if direct else cli.probe_online()
+        if not online:
+            raise ProviderError("PS5 当前离线，请先开机后再试")
+        return _scan_saves(save_scan_source(cfg), cli, cfg, uid, str(prof["uid_hex"]).lower())
+    finally:
+        cli.close()
+
+
 def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
+    include_videos = cli.capabilities().get("videos", True)
     auto_archive_videos = get_int_setting("auto_archive_videos", 1) == 1
     screenshot_max_width = get_int_setting("screenshot_max_width", 0)
     desired_ss_quality = "lite" if screenshot_max_width > 0 else "full"
@@ -881,9 +1211,13 @@ def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
         ("screenshot", cli.scan_screenshots),
         ("video", cli.scan_videos),
     ):
+        if kind == "video" and not include_videos:
+            continue
         try:
             items, complete = scanner()
             scan_ok[kind] = complete
+            if not complete and cli.provider_name == "ava1":
+                summary["warnings"].append(f"{kind} directory scan incomplete")
         except ProviderError as exc:
             summary["warnings"].append(f"{kind} scan: {exc}")
             items = []
@@ -947,9 +1281,10 @@ def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
                         (item["ps5_size"], item["title_id"] or ex["title_id"], now, ex["id"]),
                     )
 
-        for r in conn.execute(
+        videos = conn.execute(
             "SELECT id, filename, local_path FROM media WHERE kind = 'video' AND local_path IS NOT NULL AND local_path != ''"
-        ).fetchall():
+        ).fetchall() if include_videos else []
+        for r in videos:
             ext = Path(r["filename"]).suffix.lower()
             if ext not in (".mp4", ".webm", ".mkv", ".mov"):
                 ext = ".mp4"
@@ -968,6 +1303,7 @@ def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
                 """
                 SELECT * FROM media
                 WHERE ps5_exists = 1 AND deleted_from_nas = 0
+                  AND (? OR kind = 'screenshot')
                   AND (
                     archived = 0
                     OR local_path IS NULL
@@ -976,13 +1312,15 @@ def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
                   )
                 ORDER BY captured_at DESC
                 """,
-                (desired_ss_quality,),
+                (include_videos, desired_ss_quality),
             ).fetchall()
         ]
 
     for row in to_archive:
         mid = row["id"]
         kind = row["kind"]
+        if cli.provider_name == "ava1" and row["ps5_path"] not in remote_items:
+            continue
         thumb_rel = f"media/thumbs/{mid}.jpg"
         thumb_abs = DATA_DIR / thumb_rel
 
@@ -1089,8 +1427,9 @@ def _sync_media(cli: ConsoleProvider, now: int, summary: dict) -> None:
                     (tid, resolved, "PS5" if tid.startswith("PPSA") else "PS4", now, now),
                 )
 
-    evict_res = enforce_video_cache_limit(active_leases=active_media_lease_ids())
-    summary["videos_evicted"] = evict_res["evicted"]
+    if include_videos:
+        evict_res = enforce_video_cache_limit(active_leases=active_media_lease_ids())
+        summary["videos_evicted"] = evict_res["evicted"]
 
 
 def run_sync(trigger: str = "auto") -> dict:
@@ -1110,15 +1449,18 @@ def run_sync(trigger: str = "auto") -> dict:
         "games_synced": 0,
         "appdb_pulled": False,
         "trophies_synced": 0,
+        "uds_synced": 0,
         "screenshots_archived": 0,
         "videos_archived": 0,
         "videos_evicted": 0,
         "warnings": [],
     }
     try:
-        cli = create_provider()
+        cli = create_provider(cfg)
         now = int(time.time())
-        if not cli.probe_online():
+        direct = isinstance(cli, Ava1Provider)
+        online = (_poll_helper(cfg) or {}).get("state") == "reachable" if direct else cli.probe_online()
+        if not online:
             _set_live(online=False, current_title="", last_probe_at=now)
             if trigger == "manual":
                 rid = start_sync_run(trigger)
@@ -1131,10 +1473,32 @@ def run_sync(trigger: str = "auto") -> dict:
         preferred_lang = settings.get("preferred_lang", "zh-Hans")
 
         uid, uid_hex = _sync_profiles(cli, now)
+        if cfg["provider"] == "ava1" and uid is None:
+            raise ProviderError("AVA1 未读取到 PS5 用户，无法同步奖杯")
         _set_live(sync_stage="games")
         npbind_by_title = _sync_games_and_assets(cli, uid, now, summary)
         _set_live(sync_stage="trophies")
         _sync_trophies(cli, uid, uid_hex, npbind_by_title, preferred_lang, now, summary)
+        _set_live(sync_stage="progress")
+        _sync_uds_progress(cli, uid, uid_hex, now, summary)
+        save_source = save_scan_source(cfg)
+        if uid is not None and save_source:
+            with db_session() as conn:
+                has_gta6 = conn.execute("SELECT 1 FROM games WHERE title_id = ?", (GTA6_TITLE_ID,)).fetchone()
+            if has_gta6:
+                try:
+                    last_attempt = f"{save_source}_save_attempt_{uid}"
+                    due = now - get_int_setting(last_attempt, 0) >= 1800
+                    if save_source == "ftp" or due or trigger in ("manual", "online", "game_exit"):
+                        if save_source != "ftp":
+                            set_setting(last_attempt, now)
+                        save_result = _scan_saves(save_source, cli, cfg, uid, uid_hex)
+                        summary["saves_synced"] = save_result["slots_updated"]
+                        summary["warnings"].extend(save_result["warnings"])
+                    else:
+                        summary["saves_synced"] = 0
+                except ProviderError as exc:
+                    summary["warnings"].append(f"GTA VI saves: {exc}")
         _set_live(sync_stage="media")
         _sync_media(cli, now, summary)
 
@@ -1221,34 +1585,45 @@ def background_loop(stop_event: threading.Event) -> None:
             set_setting("ts_repaired_v1", "1")
     except Exception:
         pass
+    refresh_helper_status()
     if get_connection_config()["configured"]:
         run_sync(trigger="startup")
     last_full_sync = time.time()
     live = get_live_state()
     prev_online = bool(live["online"])
     prev_title = str(live["current_title"] or "")
+    pending_trigger = ""
 
     while not stop_event.wait(float(STATUS_POLL_SEC)):
-        probe = probe_console()
+        probe = probe_console(poll_helper=True)
         cur_online = bool(probe["online"])
         cur_title = str(probe["current_title"] or "")
 
-        trigger = ""
-        if not prev_online and cur_online:
-            trigger = "online"
-        elif cur_online and prev_title and cur_title != prev_title:
+        exited = (
+            prev_title and prev_title != cur_title
+            and prev_title in probe.get("ended_titles", ())
+        )
+        if not cur_online:
+            pending_trigger = ""
+        elif not prev_online:
+            pending_trigger = "online"
+        elif exited:
             if stop_event.wait(3.0):
                 break
-            trigger = "game_exit"
-        else:
+            pending_trigger = "game_exit"
+        elif not pending_trigger:
             interval = get_int_setting("sync_interval_sec", DEFAULT_SYNC_INTERVAL_SEC)
             latest_sync = max(last_full_sync, float(get_live_state().get("last_sync_at") or 0))
             if interval > 0 and cur_online and (time.time() - latest_sync >= interval):
-                trigger = "auto"
+                pending_trigger = "auto"
 
         prev_online = cur_online
-        prev_title = cur_title
+        # An empty foreground title alone may mean there was no usable observation.
+        if not cur_online or cur_title or exited:
+            prev_title = cur_title
 
-        if trigger:
-            run_sync(trigger=trigger)
-            last_full_sync = time.time()
+        if pending_trigger:
+            result = run_sync(trigger=pending_trigger)
+            if result.get("reason") != "sync_already_running":
+                pending_trigger = ""
+                last_full_sync = time.time()

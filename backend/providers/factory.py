@@ -2,10 +2,27 @@
 
 from __future__ import annotations
 
-from ..config import CONSOLE_ADDR, ENGINE_URL, FTP_PASS, FTP_PORT, FTP_USER, PROVIDER
+from ..config import AVA1_PORT, CONSOLE_ADDR, FTP_PASS, FTP_PORT, FTP_SAVE_ROOT, FTP_USER, SYNC_PROVIDER
 from ..db import get_settings
+from .ava1_provider import Ava1Provider
 from .base import ConsoleProvider
 from .ftp_provider import FtpProvider
+
+
+def normalize_save_root(value: str) -> str:
+    """Normalize a configured absolute FTP export directory."""
+    path = value.strip().rstrip("/")
+    if not value.strip():
+        return ""
+    if (
+        not path.startswith("/")
+        or len(path) > 512
+        or "\\" in path
+        or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        or any(part in {"", ".", ".."} for part in path[1:].split("/"))
+    ):
+        raise ValueError("Use an absolute FTP directory path, for example /data/playvault-saves.")
+    return path
 
 
 def get_connection_config(override: dict | None = None) -> dict:
@@ -19,20 +36,13 @@ def get_connection_config(override: dict | None = None) -> dict:
         else (s.get("console_addr") or CONSOLE_ADDR)
     ).strip()
 
-    engine_url = str(
-        ov.get("engine_url")
-        if ov.get("engine_url") is not None
-        else (s.get("engine_url") or ENGINE_URL)
-    ).strip().rstrip("/")
-
-    raw_provider = str(
-        ov.get("provider")
-        if ov.get("provider") is not None
-        else (s.get("provider") or PROVIDER)
-    ).strip().lower()
-
-    if raw_provider not in ("ftp", "ps5upload"):
-        raw_provider = "ps5upload" if engine_url else "ftp"
+    root = ov.get("ftp_save_root")
+    if root is None:
+        root = s.get("ftp_save_root", FTP_SAVE_ROOT)
+    try:
+        save_root = normalize_save_root(str(root))
+    except ValueError:
+        save_root = ""
 
     raw_port = ov.get("ftp_port") if ov.get("ftp_port") is not None else (s.get("ftp_port") or FTP_PORT)
     try:
@@ -48,25 +58,34 @@ def get_connection_config(override: dict | None = None) -> dict:
         ov.get("ftp_pass") if ov.get("ftp_pass") is not None else (s.get("ftp_pass") or FTP_PASS)
     )
 
-    configured = bool(console_addr) and (raw_provider == "ftp" or bool(engine_url))
+    raw_ava1 = (
+        ov.get("ava1_port")
+        if ov.get("ava1_port") is not None
+        else (s.get("ava1_port") if s.get("ava1_port") not in (None, "") else AVA1_PORT)
+    )
+    try:
+        ava1_port = max(0, min(65535, int(raw_ava1)))
+    except (TypeError, ValueError):
+        ava1_port = max(0, min(65535, int(AVA1_PORT or 0)))
+
+    provider = ov.get("provider") or s.get("sync_provider") or SYNC_PROVIDER
     return {
-        "configured": configured,
-        "provider": raw_provider,
+        "configured": bool(console_addr),
+        "provider": "ava1" if provider == "ava1" else "ftp",
         "console_addr": console_addr,
         "ftp_port": ftp_port,
         "ftp_user": ftp_user,
         "ftp_pass": ftp_pass,
-        "engine_url": engine_url,
+        "ftp_save_root": save_root,
+        "ava1_port": ava1_port,
     }
 
 
 def create_provider(override: dict | None = None) -> ConsoleProvider:
     """Instantiate the configured ConsoleProvider."""
     cfg = get_connection_config(override)
-    if cfg["provider"] == "ps5upload":
-        from .ps5upload_provider import PS5UploadProvider
-
-        return PS5UploadProvider(engine_url=cfg["engine_url"], console_addr=cfg["console_addr"])
+    if cfg["provider"] == "ava1":
+        return Ava1Provider(host=cfg["console_addr"], port=cfg["ava1_port"])
     return FtpProvider(
         host=cfg["console_addr"],
         port=cfg["ftp_port"],

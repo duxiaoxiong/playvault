@@ -4,6 +4,7 @@ import { api, getViewUid } from "../api.js";
 import { trophyGradeSvg, uiIcons } from "../icons.js";
 import { t } from "../i18n.js";
 import { esc, formatDateTime, formatRelativeTime, showToast } from "../utils.js";
+import { openFilterSheet } from "../components/filter_sheet.js";
 import { openLightbox } from "../components/lightbox.js";
 
 const GRADES = ["platinum", "gold", "silver", "bronze"];
@@ -57,21 +58,39 @@ function guideSlotHtml(setName, item, revealed) {
   if (!revealed) return `<span data-role="guide-slot"></span>`;
   return `
     <a
-      class="trophy-row-action-link"
+      class="tr-icon-act"
       data-role="guide-slot"
       href="${esc(guideSearchUrl(setName, item.name))}"
       target="_blank"
       rel="noopener noreferrer"
+      title="${esc(t("trophies.guide_btn"))}"
+      aria-label="${esc(t("trophies.guide_btn"))}"
     >
       ${uiIcons.external}
-      <span>${esc(t("trophies.guide_btn"))}</span>
     </a>`;
+}
+
+function progressBarSlotHtml(item, revealed) {
+  if (!revealed || !item.target_value) return `<div data-role="prog-slot"></div>`;
+  const targetNum = Number(item.target_value || 0);
+  if (!Number.isFinite(targetNum) || targetNum <= 0) {
+    return `<div class="tr-prog-row" data-role="prog-slot"><span class="tr-prog-num tabular-num">${esc(item.target_value)}</span></div>`;
+  }
+  const rawCur = Number(item.progress_value || 0);
+  const cur = item.earned && rawCur < targetNum ? targetNum : rawCur;
+  const pct = Math.min(100, Math.max(0, (cur / targetNum) * 100));
+  return `
+    <div class="tr-prog-row" data-role="prog-slot">
+      <div class="pv-line-track"><div class="pv-line-fill ${item.earned || pct >= 100 ? "done" : ""}" style="width:${pct}%"></div></div>
+      <span class="tr-prog-num tabular-num">${cur.toLocaleString()} / ${targetNum.toLocaleString()}</span>
+    </div>`;
 }
 
 export function createTrophiesView({
   setHeroBackdrop,
   navigateToGame,
   navigateToMedia,
+  navigateToProgress,
   onRouteChange,
   getStatusData,
 }) {
@@ -84,10 +103,16 @@ export function createTrophiesView({
   let detailQuery = "";
   let focusTrophyId = null;
 
+  let overviewTab = "sets"; // sets | recent | pinned
   let recentExpanded = false;
   let setQuery = "";
   let setFilter = "all";
   let setSort = "recent";
+  let ovSearchOpen = false;
+  let detSearchOpen = false;
+  let detMoreOpen = false;
+  let detMoreOutside = null;
+  let detMoreEsc = null;
 
   let overviewData = null;
   let detailData = null;
@@ -246,14 +271,94 @@ export function createTrophiesView({
     const offset = c * (1 - (lv.progress_pct || 0) / 100);
     const remPoints = Math.max(0, (lv.next_level_points || 0) - (lv.points_into_level || 0));
 
+    const tabs = [
+      { id: "sets", label: t("trophies.sets_section"), count: (data.sets || []).length },
+      ...(allRecent.length ? [{ id: "recent", label: t("trophies.recent_section"), count: allRecent.length }] : []),
+      ...(pinned.length ? [{ id: "pinned", label: t("trophies.pinned_section"), count: pinned.length }] : []),
+    ];
+    if (!tabs.some((tb) => tb.id === overviewTab)) overviewTab = "sets";
+
+    const sectionHtml =
+      overviewTab === "pinned"
+        ? `<section class="ed-section">
+             <div class="pinned-targets-grid">
+               ${pinned
+                 .map((item) => {
+                   const revSet = loadRevealedSet(uid, item.np_comm_id);
+                   const isRev = !item.hidden || revSet.has(Number(item.trophy_id));
+                   return `
+                     <div class="pinned-target-card" role="button" tabindex="0" data-jump-set="${esc(item.np_comm_id)}" data-jump-trophy="${item.trophy_id}">
+                       ${
+                         isRev && item.icon_url
+                           ? `<img src="${esc(item.icon_url)}" alt="" loading="lazy" />`
+                           : `<div class="pinned-target-mask">${item.hidden ? uiIcons.lock : trophyGradeSvg(item.grade, 20)}</div>`
+                       }
+                       <div style="min-width:0;flex:1">
+                         <div style="font-weight:700;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
+                           isRev ? item.name : t("trophies.hidden_title")
+                         )}</div>
+                         <div style="font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
+                           item.set_name
+                         )}</div>
+                       </div>
+                       <button type="button" class="icon-btn icon-btn-sm" data-unpin-overview="${esc(item.np_comm_id)}::${item.trophy_id}" title="${esc(t("trophies.pinned_btn"))}">
+                         ${uiIcons.close}
+                       </button>
+                     </div>`;
+                 })
+                 .join("")}
+             </div>
+           </section>`
+        : overviewTab === "recent"
+          ? `<section class="ed-section">
+               <div class="recent-trophies-strip">
+                 ${recent
+                   .map(
+                     (rItem) => `
+                     <button type="button" class="recent-trophy-card" data-jump-set="${esc(rItem.np_comm_id)}" data-jump-trophy="${rItem.trophy_id}">
+                       ${
+                         rItem.icon_url
+                           ? `<img src="${esc(rItem.icon_url)}" alt="${esc(rItem.name)}" loading="lazy" />`
+                           : `<div style="width:44px;height:44px;display:grid;place-items:center">${trophyGradeSvg(rItem.grade, 22)}</div>`
+                       }
+                       <div style="min-width:0;flex:1">
+                         <div style="font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
+                           rItem.name
+                         )}</div>
+                         <div style="font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
+                           rItem.set_name
+                         )}</div>
+                         <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;display:flex;align-items:center;gap:6px">
+                           ${trophyGradeSvg(rItem.grade, 13)}
+                           <span>${esc(formatRelativeTime(rItem.earned_at))}</span>
+                         </div>
+                       </div>
+                     </button>`
+                   )
+                   .join("")}
+               </div>
+               ${
+                 allRecent.length > 12
+                   ? `<div style="margin-top:12px">
+                        <button type="button" class="link-subtle" id="btn-toggle-recent">${esc(
+                          recentExpanded ? t("trophies.recent_less") : t("trophies.recent_more")
+                        )}</button>
+                      </div>`
+                   : ""
+               }
+             </section>`
+          : `<section class="ed-section">
+               <div id="trophies-sets-list"></div>
+             </section>`;
+
     containerEl.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:24px">
-        <div class="glass-panel" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:22px">
+      <div class="ed-page">
+        <div class="trophy-summary-band">
           <div class="level-ring-wrap">
             <div class="ring-box">
               <svg viewBox="0 0 86 86" width="86" height="86">
-                <circle cx="43" cy="43" r="${r}" stroke="rgba(255,255,255,0.12)" stroke-width="6" fill="none"/>
-                <circle cx="43" cy="43" r="${r}" stroke="var(--ps-glow)" stroke-width="6" fill="none"
+                <circle cx="43" cy="43" r="${r}" stroke="rgba(255,255,255,0.12)" stroke-width="5" fill="none"/>
+                <circle cx="43" cy="43" r="${r}" stroke="var(--ps-glow)" stroke-width="5" fill="none"
                   stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" stroke-linecap="round"/>
               </svg>
               <div class="ring-label">
@@ -262,18 +367,18 @@ export function createTrophiesView({
               </div>
             </div>
             <div>
-              <div style="font-size:12px;color:var(--text-dim);letter-spacing:0.06em;text-transform:uppercase">${esc(
+              <div style="font-size:11.5px;color:var(--text-muted);font-weight:700">${esc(
                 t("trophies.level_label")
               )}</div>
-              <div style="font-size:24px;font-weight:800">Lv.${lv.level}</div>
-              <div style="font-size:13px;color:var(--text-dim)">${esc(
+              <div style="font-size:22px;font-weight:800;line-height:1.15">Lv.${lv.level}</div>
+              <div style="font-size:12.5px;color:var(--text-dim);margin-top:2px">${esc(
                 t("trophies.points_summary", {
                   earned: tot.earned || 0,
                   total: tot.total || 0,
                   points: lv.points || 0,
                 })
               )}</div>
-              <div style="font-size:12px;color:var(--text-muted);margin-top:2px">${esc(
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">${esc(
                 lv.level >= 999
                   ? t("trophies.max_level")
                   : t("trophies.next_level_hint", { rem: remPoints })
@@ -285,9 +390,9 @@ export function createTrophiesView({
             ${GRADES.map(
               (g) => `
               <div class="grade-stat-box">
-                ${trophyGradeSvg(g, 24)}
+                ${trophyGradeSvg(g, 20)}
                 <div>
-                  <div class="grade-stat-val">${tot[g] || 0}</div>
+                  <div class="grade-stat-val tabular-num">${tot[g] || 0}</div>
                   <div class="grade-stat-lbl">${esc(t(`trophies.grade_${g}`))}</div>
                 </div>
               </div>`
@@ -295,130 +400,33 @@ export function createTrophiesView({
           </div>
         </div>
 
-        ${
-          pinned.length > 0
-            ? `<section>
-                 <div class="section-head-line">
-                   <h3 class="section-title" style="font-size:18px;display:inline-flex;align-items:center;gap:7px">
-                     ${uiIcons.pin(true)} ${esc(t("trophies.pinned_section"))}
-                   </h3>
-                 </div>
-                 <div class="pinned-targets-grid">
-                   ${pinned
-                     .map((item) => {
-                       const revSet = loadRevealedSet(uid, item.np_comm_id);
-                       const isRev = !item.hidden || revSet.has(Number(item.trophy_id));
-                       return `
-                         <div class="pinned-target-card" role="button" tabindex="0" data-jump-set="${esc(item.np_comm_id)}" data-jump-trophy="${item.trophy_id}">
-                           ${
-                             isRev && item.icon_url
-                               ? `<img src="${esc(item.icon_url)}" alt="" loading="lazy" />`
-                               : `<div class="pinned-target-mask">${item.hidden ? uiIcons.lock : trophyGradeSvg(item.grade, 20)}</div>`
-                           }
-                           <div style="min-width:0;flex:1">
-                             <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-                               isRev ? item.name : t("trophies.hidden_title")
-                             )}</div>
-                             <div style="font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-                               item.set_name
-                             )}</div>
-                           </div>
-                           <button type="button" class="icon-btn icon-btn-sm" data-unpin-overview="${esc(item.np_comm_id)}::${item.trophy_id}" title="${esc(t("trophies.pinned_btn"))}">
-                             ${uiIcons.close}
-                           </button>
-                         </div>`;
-                     })
-                     .join("")}
-                 </div>
-               </section>`
-            : ""
-        }
+        <div class="ed-sticky-head">
+          <nav class="ed-tabs" role="tablist">
+            ${tabs
+              .map(
+                (tb) => `
+                <button type="button" role="tab" aria-selected="${overviewTab === tb.id ? "true" : "false"}"
+                        class="ed-tab ${overviewTab === tb.id ? "active" : ""}" data-trophy-ov-tab="${tb.id}">
+                  <span>${esc(tb.label)}</span>
+                  <span class="ed-tab-num tabular-num">${tb.count}</span>
+                </button>`
+              )
+              .join("")}
+          </nav>
+          ${overviewTab === "sets" ? `<div id="sets-action-mount"></div>` : ""}
+        </div>
 
-        ${
-          recent.length > 0
-            ? `<section>
-                 <div class="section-head-line">
-                   <h3 class="section-title" style="font-size:18px">${esc(t("trophies.recent_section"))}</h3>
-                   ${
-                     allRecent.length > 12
-                       ? `<button type="button" class="link-subtle" id="btn-toggle-recent">${esc(
-                           recentExpanded ? t("trophies.recent_less") : t("trophies.recent_more")
-                         )}</button>`
-                       : ""
-                   }
-                 </div>
-                 <div class="recent-trophies-strip">
-                   ${recent
-                     .map(
-                       (rItem) => `
-                       <button type="button" class="recent-trophy-card" data-jump-set="${esc(rItem.np_comm_id)}" data-jump-trophy="${rItem.trophy_id}">
-                         ${
-                           rItem.icon_url
-                             ? `<img src="${esc(rItem.icon_url)}" alt="${esc(rItem.name)}" loading="lazy" />`
-                             : `<div style="width:48px;height:48px;display:grid;place-items:center">${trophyGradeSvg(rItem.grade, 24)}</div>`
-                         }
-                         <div style="min-width:0;flex:1">
-                           <div style="font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-                             rItem.name
-                           )}</div>
-                           <div style="font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-                             rItem.set_name
-                           )}</div>
-                           <div style="font-size:11px;color:var(--text-muted);margin-top:2px;display:flex;align-items:center;gap:6px">
-                             ${trophyGradeSvg(rItem.grade, 13)}
-                             <span>${esc(formatRelativeTime(rItem.earned_at))}</span>
-                           </div>
-                         </div>
-                       </button>`
-                     )
-                     .join("")}
-                 </div>
-               </section>`
-            : ""
-        }
-
-        <section>
-          <div class="library-header" style="margin-bottom:12px">
-            <h3 class="section-title" style="font-size:18px">${esc(t("trophies.sets_section"))}</h3>
-            <span class="section-sub" id="trophies-sets-count"></span>
-          </div>
-
-          <div class="view-toolbar">
-            <div class="search-field">
-              <span class="search-field-icon">${uiIcons.search}</span>
-              <input
-                type="search"
-                class="glass-input search-input"
-                id="sets-search-input"
-                value="${esc(setQuery)}"
-                placeholder="${esc(t("trophies.search_sets"))}"
-              />
-            </div>
-            <div class="filter-pills">
-              ${["all", "chase", "plat", "inprog", "zero"]
-                .map(
-                  (f) =>
-                    `<button type="button" class="filter-pill ${setFilter === f ? "active" : ""}" data-set-filter="${f}">${esc(
-                      t(`trophies.sfilter_${f}`)
-                    )}</button>`
-                )
-                .join("")}
-            </div>
-            <select class="glass-select toolbar-select" id="sets-sort-select" aria-label="Sort sets">
-              ${["recent", "pct", "name"]
-                .map(
-                  (s) =>
-                    `<option value="${s}" ${setSort === s ? "selected" : ""}>${esc(
-                      t(`trophies.ssort_${s}`)
-                    )}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-
-          <div id="trophies-sets-list"></div>
-        </section>
+        ${sectionHtml}
       </div>`;
+
+    containerEl.querySelectorAll("[data-trophy-ov-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.trophyOvTab || "sets";
+        if (next === overviewTab) return;
+        overviewTab = next;
+        renderOverview(overviewData);
+      });
+    });
 
     containerEl.querySelectorAll("[data-jump-set]").forEach((el) => {
       const go = () => {
@@ -455,27 +463,136 @@ export function createTrophiesView({
       renderOverview(overviewData);
     });
 
-    containerEl.querySelector("#sets-search-input")?.addEventListener("input", (e) => {
-      setQuery = e.target.value;
-      renderSetsRows();
-    });
+    function renderSetsActionBar() {
+      const mount = containerEl?.querySelector("#sets-action-mount");
+      if (!mount) return;
 
-    containerEl.querySelectorAll("[data-set-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        setFilter = btn.dataset.setFilter;
-        containerEl.querySelectorAll("[data-set-filter]").forEach((b) => {
-          b.classList.toggle("active", b.dataset.setFilter === setFilter);
+      if (ovSearchOpen) {
+        mount.innerHTML = `
+          <div class="pv-action-bar is-searching">
+            <div class="pv-search-inline-full">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="sets-search-input" class="pv-search-field"
+                     value="${esc(setQuery)}" placeholder="${esc(t("trophies.search_sets"))}" enterkeyhint="search" />
+              <button type="button" class="pv-icon-action" id="btn-sets-close-search" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+            </div>
+          </div>`;
+        const inp = mount.querySelector("#sets-search-input");
+        inp?.addEventListener("input", (e) => {
+          setQuery = e.target.value;
+          renderSetsRows();
         });
+        mount.querySelector("#btn-sets-close-search")?.addEventListener("click", () => {
+          ovSearchOpen = false;
+          setQuery = "";
+          renderSetsActionBar();
+          renderSetsRows();
+        });
+        inp?.focus();
+        return;
+      }
+
+      const filterParts = [];
+      if (setFilter !== "all") filterParts.push(t(`trophies.sfilter_${setFilter}`));
+      if (setSort !== "recent") filterParts.push(t(`trophies.ssort_${setSort}`));
+      const hasFilter = filterParts.length > 0;
+
+      mount.innerHTML = `
+        <div class="pv-action-bar">
+          <div class="pv-action-left">
+            <span class="pv-bar-count tabular-num" id="trophies-sets-count"></span>
+            ${
+              hasFilter
+                ? `<button type="button" class="pv-active-tag" id="btn-sets-clear-filter">
+                     <span>${esc(filterParts.join(" · "))}</span>
+                     <span class="pv-active-tag-x" aria-hidden="true">×</span>
+                   </button>`
+                : ""
+            }
+          </div>
+          <div class="pv-action-right">
+            <div class="pv-search-desktop">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="sets-search-input" class="pv-search-field"
+                     value="${esc(setQuery)}" placeholder="${esc(t("trophies.search_sets"))}" enterkeyhint="search" />
+            </div>
+            <button type="button" class="pv-icon-action pv-mobile-only ${setQuery ? "has-dot" : ""}" id="btn-sets-open-search" aria-label="${esc(t("trophies.search_sets"))}">
+              ${uiIcons.search}
+            </button>
+            <button type="button" class="pv-filter-btn ${hasFilter ? "has-active" : ""}" id="btn-sets-open-filter">
+              ${uiIcons.filter}
+              <span>${esc(t("progress.filter_btn"))}</span>
+              ${hasFilter ? `<span class="pv-active-dot" aria-hidden="true"></span>` : ""}
+            </button>
+          </div>
+        </div>`;
+
+      mount.querySelector("#sets-search-input")?.addEventListener("input", (e) => {
+        setQuery = e.target.value;
         renderSetsRows();
       });
-    });
+      mount.querySelector("#btn-sets-open-search")?.addEventListener("click", () => {
+        ovSearchOpen = true;
+        renderSetsActionBar();
+      });
+      mount.querySelector("#btn-sets-clear-filter")?.addEventListener("click", () => {
+        setFilter = "all";
+        setSort = "recent";
+        renderSetsActionBar();
+        renderSetsRows();
+      });
+      mount.querySelector("#btn-sets-open-filter")?.addEventListener("click", () => {
+        openFilterSheet({
+          title: t("progress.filter_title"),
+          groups: [
+            {
+              key: "setFilter",
+              label: t("progress.filter_status"),
+              options: ["all", "chase", "plat", "inprog", "zero"].map((f) => ({
+                id: f,
+                label: t(`trophies.sfilter_${f}`),
+              })),
+            },
+            {
+              key: "setSort",
+              label: t("trophies.ssort_recent"),
+              options: ["recent", "pct", "name"].map((s) => ({
+                id: s,
+                label: t(`trophies.ssort_${s}`),
+              })),
+            },
+          ],
+          initial: { setFilter, setSort },
+          defaults: { setFilter: "all", setSort: "recent" },
+          onApply: (vals) => {
+            setFilter = vals.setFilter || "all";
+            setSort = vals.setSort || "recent";
+            renderSetsActionBar();
+            renderSetsRows();
+          },
+        });
+      });
+    }
 
-    containerEl.querySelector("#sets-sort-select")?.addEventListener("change", (e) => {
-      setSort = e.target.value;
+    if (overviewTab === "sets") {
+      renderSetsActionBar();
       renderSetsRows();
-    });
+    }
+  }
 
-    renderSetsRows();
+  function closeDetMoreMenu() {
+    if (!detMoreOpen) return;
+    detMoreOpen = false;
+    if (detMoreOutside) {
+      document.removeEventListener("click", detMoreOutside, true);
+      detMoreOutside = null;
+    }
+    if (detMoreEsc) {
+      document.removeEventListener("keydown", detMoreEsc, true);
+      detMoreEsc = null;
+    }
+    containerEl?.querySelector("#tr-more-popover")?.remove();
+    containerEl?.querySelector("#btn-tr-more")?.setAttribute("aria-expanded", "false");
   }
 
   function updateBulkRevealButton() {
@@ -494,45 +611,57 @@ export function createTrophiesView({
     const setName = detailData.set?.name || "";
 
     const oldIcon = rowEl.querySelector('[data-role="icon-slot"]');
-    if (oldIcon) {
-      oldIcon.outerHTML = iconSlotHtml(item, revealed);
-    }
+    if (oldIcon) oldIcon.outerHTML = iconSlotHtml(item, revealed);
 
     const titleEl = rowEl.querySelector('[data-role="title-slot"]');
-    if (titleEl) {
-      titleEl.textContent = revealed ? item.name : t("trophies.hidden_title");
-    }
+    if (titleEl) titleEl.textContent = revealed ? item.name : t("trophies.hidden_title");
 
     const detailEl = rowEl.querySelector('[data-role="detail-slot"]');
     if (detailEl) {
       if (revealed) {
-        const desc = item.detail || "—";
-        const targetHtml = item.target_value
-          ? ` <span class="trophy-target-chip">${esc(item.target_value)}</span>`
-          : "";
-        detailEl.innerHTML = `${esc(desc)}${targetHtml}`;
+        detailEl.innerHTML = esc(item.detail || "—");
       } else {
-        detailEl.textContent = t("trophies.hidden_reveal_btn");
+        detailEl.innerHTML = `<button type="button" class="tr-reveal-link" data-toggle-reveal="${item.trophy_id}">${uiIcons.eye} ${esc(
+          t("trophies.hidden_reveal_btn")
+        )}</button>`;
+        detailEl.querySelector("[data-toggle-reveal]")?.addEventListener("click", () => toggleRevealFor(item.trophy_id));
       }
     }
 
-    const toggleBtn = rowEl.querySelector("[data-toggle-reveal]");
-    if (toggleBtn) {
-      toggleBtn.innerHTML = `${revealed ? uiIcons.eyeOff : uiIcons.eye} <span>${esc(
-        revealed ? t("trophies.hidden_hide_btn") : t("trophies.hidden_reveal_btn")
-      )}</span>`;
-      toggleBtn.setAttribute("aria-expanded", revealed ? "true" : "false");
+    const progSlot = rowEl.querySelector('[data-role="prog-slot"]');
+    if (progSlot) progSlot.outerHTML = progressBarSlotHtml(item, revealed);
+
+    const toggleIcon = rowEl.querySelector('[data-role="reveal-icon"]');
+    if (toggleIcon) {
+      toggleIcon.innerHTML = revealed ? uiIcons.eyeOff : uiIcons.eye;
+      toggleIcon.setAttribute("title", revealed ? t("trophies.hidden_hide_btn") : t("trophies.hidden_reveal_btn"));
+      toggleIcon.setAttribute("aria-expanded", revealed ? "true" : "false");
     }
 
     const guideSlot = rowEl.querySelector('[data-role="guide-slot"]');
-    if (guideSlot) {
-      guideSlot.outerHTML = guideSlotHtml(setName, item, revealed);
-    }
+    if (guideSlot) guideSlot.outerHTML = guideSlotHtml(setName, item, revealed);
+  }
+
+  function toggleRevealFor(tid) {
+    if (!detailData) return;
+    const uid = activeUid();
+    const s = detailData.set;
+    const item = (detailData.trophies || []).find((x) => x.trophy_id === tid);
+    if (!item) return;
+    const nextSet = loadRevealedSet(uid, s.np_comm_id);
+    const nextRev = !nextSet.has(tid);
+    if (nextRev) nextSet.add(tid);
+    else nextSet.delete(tid);
+    saveRevealedSet(uid, s.np_comm_id, nextSet);
+    const rowEl = containerEl?.querySelector(`.trophy-row[data-trophy-id="${tid}"]`);
+    if (rowEl) patchRowRevealInPlace(rowEl, item, nextRev);
+    updateBulkRevealButton();
   }
 
   function renderDetailList() {
     if (!containerEl || !detailData) return;
     const mountEl = containerEl.querySelector("#detail-list-mount");
+    const countEl = containerEl.querySelector("#detail-result-count");
     if (!mountEl) return;
 
     const uid = activeUid();
@@ -545,15 +674,19 @@ export function createTrophiesView({
       if (detailGrade && item.grade !== detailGrade) return false;
       if (q) {
         const rev = isTrophyRevealed(item, revSet);
-        if (!rev) return false; // Never leak unrevealed spoilers via search hits
+        if (!rev) return false;
         const hay = `${item.name || ""} ${item.detail || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
+    if (countEl) {
+      countEl.textContent = `${items.length} / ${s.total_count}`;
+    }
+
     if (!items.length) {
-      mountEl.innerHTML = `<div class="empty-state">${esc(t("trophies.empty_items"))}</div>`;
+      mountEl.innerHTML = `<div class="pv-empty-block"><p>${esc(t("trophies.empty_items"))}</p></div>`;
       updateBulkRevealButton();
       return;
     }
@@ -562,73 +695,70 @@ export function createTrophiesView({
       .map((item) => {
         const rev = isTrophyRevealed(item, revSet);
         const grp = groupsById.get(item.group_id);
-        const dlcPill =
+        const dlcTag =
           s.has_dlc && detailGroup === "all" && item.group_id !== "0000" && grp?.name
-            ? `<span class="mini-pill">${esc(grp.name)}</span>`
+            ? `<span class="tr-dlc-tag">${esc(grp.name)}</span>`
             : "";
         const moments = item.matched_media || [];
         return `
-          <div class="trophy-row ${item.earned ? "earned" : "locked"} ${
+          <div class="trophy-row tr-clean-row ${item.earned ? "earned" : "locked"} ${
             focusTrophyId === item.trophy_id ? "is-focused" : ""
           }" data-trophy-id="${item.trophy_id}">
             ${iconSlotHtml(item, rev)}
 
-            <div style="min-width:0">
-              <div class="trophy-row-title">
-                <span data-role="title-slot">${esc(rev ? item.name : t("trophies.hidden_title"))}</span>
-                ${trophyGradeSvg(item.grade, 16)}
-                ${dlcPill}
-                ${
-                  !item.earned && item.pinned
-                    ? `<span class="mini-pill pin-tag">${uiIcons.pin(true)}</span>`
-                    : ""
-                }
+            <div class="tr-main">
+              <div class="tr-head">
+                <div class="tr-title-wrap">
+                  <strong class="tr-title" data-role="title-slot">${esc(rev ? item.name : t("trophies.hidden_title"))}</strong>
+                  <span class="tr-grade">${trophyGradeSvg(item.grade, 15)}</span>
+                  ${dlcTag}
+                </div>
+                <div class="tr-actions">
+                  ${
+                    item.hidden && !item.earned
+                      ? `<button type="button" class="tr-icon-act" data-role="reveal-icon" data-toggle-reveal="${item.trophy_id}"
+                                 aria-expanded="${rev ? "true" : "false"}"
+                                 title="${esc(rev ? t("trophies.hidden_hide_btn") : t("trophies.hidden_reveal_btn"))}">
+                           ${rev ? uiIcons.eyeOff : uiIcons.eye}
+                         </button>`
+                      : ""
+                  }
+                  ${
+                    !item.earned
+                      ? `<button type="button" class="tr-icon-act ${item.pinned ? "active" : ""}" data-pin-trophy="${item.trophy_id}"
+                                 aria-pressed="${item.pinned ? "true" : "false"}"
+                                 title="${esc(item.pinned ? t("trophies.pinned_btn") : t("trophies.pin_btn"))}">
+                           ${uiIcons.pin(Boolean(item.pinned))}
+                         </button>`
+                      : ""
+                  }
+                  ${guideSlotHtml(s.name, item, rev)}
+                </div>
               </div>
 
-              <div class="trophy-row-detail" data-role="detail-slot">
+              <div class="tr-desc" data-role="detail-slot">
                 ${
                   rev
-                    ? `${esc(item.detail || "—")}${
-                        item.target_value
-                          ? ` <span class="trophy-target-chip">${esc(item.target_value)}</span>`
-                          : ""
-                      }`
-                    : esc(t("trophies.hidden_reveal_btn"))
+                    ? esc(item.detail || "—")
+                    : `<button type="button" class="tr-reveal-link" data-toggle-reveal="${item.trophy_id}">${uiIcons.eye} ${esc(
+                        t("trophies.hidden_reveal_btn")
+                      )}</button>`
                 }
               </div>
 
-              <div class="trophy-row-actions">
-                ${
-                  item.hidden && !item.earned
-                    ? `<button
-                         type="button"
-                         class="trophy-row-action-btn"
-                         data-toggle-reveal="${item.trophy_id}"
-                         aria-expanded="${rev ? "true" : "false"}"
-                       >
-                         ${rev ? uiIcons.eyeOff : uiIcons.eye}
-                         <span>${esc(rev ? t("trophies.hidden_hide_btn") : t("trophies.hidden_reveal_btn"))}</span>
-                       </button>`
-                    : ""
-                }
-                ${
-                  !item.earned
-                    ? `<button
-                         type="button"
-                         class="trophy-row-action-btn ${item.pinned ? "active" : ""}"
-                         data-pin-trophy="${item.trophy_id}"
-                         aria-pressed="${item.pinned ? "true" : "false"}"
-                       >
-                         ${uiIcons.pin(Boolean(item.pinned))}
-                         <span>${esc(item.pinned ? t("trophies.pinned_btn") : t("trophies.pin_btn"))}</span>
-                       </button>`
-                    : ""
-                }
-                ${guideSlotHtml(s.name, item, rev)}
-              </div>
+              ${progressBarSlotHtml(item, rev)}
 
               ${
-                moments.length > 0
+                item.earned
+                  ? `<div class="tr-earned-line tabular-num">
+                       <span class="tr-earned-ok">${uiIcons.check} ${esc(t("trophies.earned_badge"))}</span>
+                       ${item.earned_at ? `<span class="pv-sep" aria-hidden="true">·</span><span>${esc(formatDateTime(item.earned_at))}</span>` : ""}
+                     </div>`
+                  : ""
+              }
+
+              ${
+                rev && moments.length > 0
                   ? `<div class="trophy-moments-row">
                        ${moments
                          .map((m, mIdx) => {
@@ -654,17 +784,6 @@ export function createTrophiesView({
                   : ""
               }
             </div>
-
-            <div class="trophy-row-right">
-              <span class="pill ${item.earned ? "installed" : "archived"}">
-                ${esc(item.earned ? t("trophies.earned_badge") : t("trophies.locked_badge"))}
-              </span>
-              ${
-                item.earned && item.earned_at
-                  ? `<div style="margin-top:6px">${esc(formatDateTime(item.earned_at))}</div>`
-                  : ""
-              }
-            </div>
           </div>`;
       })
       .join("")}</div>`;
@@ -672,19 +791,7 @@ export function createTrophiesView({
     updateBulkRevealButton();
 
     mountEl.querySelectorAll("[data-toggle-reveal]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tid = Number(btn.dataset.toggleReveal);
-        const item = (detailData.trophies || []).find((x) => x.trophy_id === tid);
-        if (!item) return;
-        const nextSet = loadRevealedSet(uid, s.np_comm_id);
-        const nextRev = !nextSet.has(tid);
-        if (nextRev) nextSet.add(tid);
-        else nextSet.delete(tid);
-        saveRevealedSet(uid, s.np_comm_id, nextSet);
-        const rowEl = btn.closest(".trophy-row");
-        patchRowRevealInPlace(rowEl, item, nextRev);
-        updateBulkRevealButton();
-      });
+      btn.addEventListener("click", () => toggleRevealFor(Number(btn.dataset.toggleReveal)));
     });
 
     mountEl.querySelectorAll("[data-pin-trophy]").forEach((btn) => {
@@ -734,198 +841,317 @@ export function createTrophiesView({
   }
 
   function renderDetail(data) {
+    closeDetMoreMenu();
     detailData = data;
     const s = data.set;
     const lockedHiddenCount = (data.trophies || []).filter((x) => x.hidden && !x.earned).length;
-    setHeroBackdrop(s.hero_url || s.icon_url || "", true);
+    setHeroBackdrop("", false);
 
-    containerEl.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:18px">
-        <div class="detail-topbar detail-topbar-sticky">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <button type="button" class="btn-glass" id="btn-trophies-back">
-              ${uiIcons.back} ${esc(t("trophies.back_list"))}
-            </button>
-            ${
-              s.title_id
-                ? `<button type="button" class="btn-glass btn-xs-nav" id="btn-goto-game">
-                     ${esc(t("trophies.goto_game"))}
-                   </button>`
-                : ""
-            }
-            ${
-              s.title_id && s.media_count > 0
-                ? `<button type="button" class="btn-glass btn-xs-nav" id="btn-goto-media">
-                     ${esc(t("trophies.goto_media", { count: s.media_count }))}
-                   </button>`
-                : ""
-            }
-          </div>
-          <div style="font-size:13px;color:var(--text-dim);font-weight:600">
-            ${esc(
-              t("trophies.detail_summary", {
-                pct: s.progress_pct,
-                earned: s.earned_count,
-                total: s.total_count,
-              })
-            )}
-          </div>
-        </div>
+    function renderDetMorePopover() {
+      const anchor = containerEl?.querySelector("#tr-more-anchor");
+      const btn = containerEl?.querySelector("#btn-tr-more");
+      if (!anchor) return;
+      anchor.querySelector("#tr-more-popover")?.remove();
+      if (!detMoreOpen) {
+        btn?.setAttribute("aria-expanded", "false");
+        return;
+      }
+      const uid = activeUid();
+      const revSet = loadRevealedSet(uid, s.np_comm_id);
+      const lockedHidden = (detailData.trophies || []).filter((x) => x.hidden && !x.earned);
+      const anyUnrevealed = lockedHidden.some((x) => !revSet.has(Number(x.trophy_id)));
 
-        <div class="glass-panel detail-header-card">
+      const pop = document.createElement("div");
+      pop.id = "tr-more-popover";
+      pop.className = "pv-more-popover";
+      pop.setAttribute("role", "menu");
+      pop.innerHTML = `
+        <div class="pv-more-sec">
           ${
-            s.icon_url
-              ? `<img class="trophy-set-icon" src="${esc(s.icon_url)}" alt="${esc(s.name)}" style="width:76px;height:76px;border-radius:16px" />`
+            s.title_id
+              ? `<button type="button" class="pv-save-pop-item" id="btn-goto-progress">
+                   <span class="pv-save-pop-title">${esc(t("games.view_progress"))}</span>
+                 </button>
+                 <button type="button" class="pv-save-pop-item" id="btn-goto-game">
+                   <span class="pv-save-pop-title">${esc(t("trophies.goto_game"))}</span>
+                 </button>`
               : ""
           }
-          <div style="flex:1;min-width:220px">
-            <div class="trophy-set-title-row">
-              <h2 class="section-title" style="font-size:22px">${esc(s.name)}</h2>
-              ${
-                s.platinum_earned
-                  ? `<span class="mini-pill plat-done">${trophyGradeSvg("platinum", 14)} ${esc(t("trophies.plat_done"))}</span>`
-                  : s.has_platinum && s.remaining_to_platinum > 0
-                  ? `<span class="mini-pill plat-chase">${esc(t("trophies.plat_left", { n: s.remaining_to_platinum }))}</span>`
-                  : ""
-              }
-            </div>
-            ${
-              s.has_dlc
-                ? `<div style="font-size:12px;color:var(--text-dim);margin-top:4px">${esc(
-                    t("trophies.base_pct", { pct: s.base_progress_pct })
-                  )} · ${esc(t("trophies.all_pct", { pct: s.progress_pct }))}</div>`
-                : ""
-            }
-            <div class="progress-bar-track" style="max-width:440px;margin-top:8px">
-              <div class="progress-bar-fill" style="width:${s.progress_pct}%"></div>
-            </div>
-          </div>
-
-          <div class="trophy-grades-row">
-            ${GRADES.map(
-              (g) => `
-              <button
-                type="button"
-                class="grade-chip grade-filter-chip ${detailGrade === g ? "active" : ""}"
-                data-grade-filter="${g}"
-                aria-pressed="${detailGrade === g ? "true" : "false"}"
-                title="${esc(t(`trophies.grade_${g}`))}"
-              >
-                ${trophyGradeSvg(g, 18)}
-                <span>${s.counts?.[g]?.earned || 0}/${s.counts?.[g]?.total || 0}</span>
-              </button>`
-            ).join("")}
-          </div>
-        </div>
-
-        ${
-          s.has_dlc && Array.isArray(s.groups) && s.groups.length > 1
-            ? `<div class="group-tabs-row" role="tablist" aria-label="Trophy Groups">
-                 <button
-                   type="button"
-                   class="filter-pill ${detailGroup === "all" ? "active" : ""}"
-                   data-group="all"
-                   role="tab"
-                   aria-selected="${detailGroup === "all" ? "true" : "false"}"
-                 >
-                   ${esc(t("trophies.group_all"))} · ${s.progress_pct}%
-                 </button>
-                 ${s.groups
-                   .map(
-                     (grp) => `
-                     <button
-                       type="button"
-                       class="filter-pill ${detailGroup === grp.id ? "active" : ""}"
-                       data-group="${esc(grp.id)}"
-                       role="tab"
-                       aria-selected="${detailGroup === grp.id ? "true" : "false"}"
-                     >
-                       ${grp.icon_url ? `<img src="${esc(grp.icon_url)}" alt="" />` : ""}
-                       <span>${esc(grp.is_base ? t("trophies.group_base") : grp.name || grp.id)}</span>
-                       <span class="group-tab-pct">${grp.earned_count}/${grp.total_count}</span>
-                     </button>`
-                   )
-                   .join("")}
-               </div>`
-            : ""
-        }
-
-        <div class="view-toolbar">
-          <div class="search-field">
-            <span class="search-field-icon">${uiIcons.search}</span>
-            <input
-              type="search"
-              class="glass-input search-input"
-              id="detail-search-input"
-              value="${esc(detailQuery)}"
-              placeholder="${esc(t("trophies.search_items"))}"
-            />
-          </div>
-
-          <div class="filter-pills">
-            ${["all", "locked", "earned", "hidden", "pinned"]
-              .map(
-                (f) =>
-                  `<button type="button" class="filter-pill ${detailFilter === f ? "active" : ""}" data-filter="${f}">
-                     ${esc(t(`trophies.filter_${f}`))}${
-                    f === "pinned" && s.pinned_count > 0 ? ` (${s.pinned_count})` : ""
-                  }
-                   </button>`
-              )
-              .join("")}
-          </div>
-
-          <select class="glass-select toolbar-select" id="detail-sort-select" aria-label="Sort trophies">
-            ${["locked_first", "default", "earned", "grade"]
-              .map(
-                (so) =>
-                  `<option value="${so}" ${detailSort === so ? "selected" : ""}>${esc(
-                    t(`trophies.sort_${so}`)
-                  )}</option>`
-              )
-              .join("")}
-          </select>
-
+          ${
+            s.title_id && s.media_count > 0
+              ? `<button type="button" class="pv-save-pop-item" id="btn-goto-media">
+                   <span class="pv-save-pop-title">${esc(t("trophies.goto_media", { count: s.media_count }))}</span>
+                 </button>`
+              : ""
+          }
           ${
             lockedHiddenCount > 0
-              ? `<button type="button" class="btn-glass btn-xs-nav" id="btn-bulk-reveal"></button>`
+              ? `<button type="button" class="pv-save-pop-item" id="btn-bulk-reveal">
+                   <span class="pv-save-pop-title">${esc(anyUnrevealed ? t("trophies.reveal_all") : t("trophies.hide_all"))}</span>
+                 </button>`
               : ""
           }
-        </div>
+        </div>`;
+      anchor.appendChild(pop);
+      btn?.setAttribute("aria-expanded", "true");
 
+      if (detMoreOutside) document.removeEventListener("click", detMoreOutside, true);
+      if (detMoreEsc) document.removeEventListener("keydown", detMoreEsc, true);
+      detMoreOutside = (ev) => {
+        if (!anchor.contains(ev.target)) closeDetMoreMenu();
+      };
+      detMoreEsc = (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeDetMoreMenu();
+        }
+      };
+      document.addEventListener("click", detMoreOutside, true);
+      document.addEventListener("keydown", detMoreEsc, true);
+
+      pop.querySelector("#btn-goto-progress")?.addEventListener("click", () => {
+        closeDetMoreMenu();
+        if (s.title_id) navigateToProgress?.(s.title_id);
+      });
+      pop.querySelector("#btn-goto-game")?.addEventListener("click", () => {
+        closeDetMoreMenu();
+        if (s.title_id) navigateToGame?.(s.title_id);
+      });
+      pop.querySelector("#btn-goto-media")?.addEventListener("click", () => {
+        closeDetMoreMenu();
+        if (s.title_id) navigateToMedia?.(s.title_id);
+      });
+      pop.querySelector("#btn-bulk-reveal")?.addEventListener("click", () => {
+        const curSet = loadRevealedSet(uid, s.np_comm_id);
+        const revealAll = lockedHidden.some((x) => !curSet.has(Number(x.trophy_id)));
+        for (const item of lockedHidden) {
+          if (revealAll) curSet.add(Number(item.trophy_id));
+          else curSet.delete(Number(item.trophy_id));
+        }
+        saveRevealedSet(uid, s.np_comm_id, curSet);
+        const listMount = containerEl.querySelector("#detail-list-mount");
+        if (listMount) {
+          for (const item of lockedHidden) {
+            const rowEl = listMount.querySelector(`.trophy-row[data-trophy-id="${item.trophy_id}"]`);
+            if (rowEl) patchRowRevealInPlace(rowEl, item, revealAll);
+          }
+        }
+        closeDetMoreMenu();
+      });
+    }
+
+    function renderDetailActionBar() {
+      const mount = containerEl?.querySelector("#detail-action-mount");
+      if (!mount) return;
+
+      if (detSearchOpen) {
+        mount.innerHTML = `
+          <div class="pv-action-bar is-searching">
+            <div class="pv-search-inline-full">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="detail-search-input" class="pv-search-field"
+                     value="${esc(detailQuery)}" placeholder="${esc(t("trophies.search_items"))}" enterkeyhint="search" />
+              <button type="button" class="pv-icon-action" id="btn-det-close-search" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+            </div>
+          </div>`;
+        const inp = mount.querySelector("#detail-search-input");
+        inp?.addEventListener("input", (e) => {
+          detailQuery = e.target.value;
+          renderDetailList();
+        });
+        mount.querySelector("#btn-det-close-search")?.addEventListener("click", () => {
+          detSearchOpen = false;
+          detailQuery = "";
+          renderDetailActionBar();
+          renderDetailList();
+        });
+        inp?.focus();
+        return;
+      }
+
+      const filterParts = [];
+      if (detailFilter !== "all") filterParts.push(t(`trophies.filter_${detailFilter}`));
+      if (detailGrade) filterParts.push(t(`trophies.grade_${detailGrade}`));
+      if (detailSortExplicit && detailSort !== "locked_first") filterParts.push(t(`trophies.sort_${detailSort}`));
+      const hasFilter = filterParts.length > 0;
+
+      mount.innerHTML = `
+        <div class="pv-action-bar">
+          <div class="pv-action-left">
+            <span class="pv-bar-count tabular-num" id="detail-result-count"></span>
+            ${
+              hasFilter
+                ? `<button type="button" class="pv-active-tag" id="btn-det-clear-filter">
+                     <span>${esc(filterParts.join(" · "))}</span>
+                     <span class="pv-active-tag-x" aria-hidden="true">×</span>
+                   </button>`
+                : ""
+            }
+          </div>
+          <div class="pv-action-right">
+            <div class="pv-search-desktop">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="detail-search-input" class="pv-search-field"
+                     value="${esc(detailQuery)}" placeholder="${esc(t("trophies.search_items"))}" enterkeyhint="search" />
+            </div>
+            <button type="button" class="pv-icon-action pv-mobile-only ${detailQuery ? "has-dot" : ""}" id="btn-det-open-search" aria-label="${esc(t("trophies.search_items"))}">
+              ${uiIcons.search}
+            </button>
+            <button type="button" class="pv-filter-btn ${hasFilter ? "has-active" : ""}" id="btn-det-open-filter">
+              ${uiIcons.filter}
+              <span>${esc(t("progress.filter_btn"))}</span>
+              ${hasFilter ? `<span class="pv-active-dot" aria-hidden="true"></span>` : ""}
+            </button>
+          </div>
+        </div>`;
+
+      mount.querySelector("#detail-search-input")?.addEventListener("input", (e) => {
+        detailQuery = e.target.value;
+        renderDetailList();
+      });
+      mount.querySelector("#btn-det-open-search")?.addEventListener("click", () => {
+        detSearchOpen = true;
+        renderDetailActionBar();
+      });
+      mount.querySelector("#btn-det-clear-filter")?.addEventListener("click", () => {
+        const needReload = detailFilter !== "all" || detailSort !== "locked_first";
+        detailFilter = "all";
+        detailGrade = "";
+        detailSort = "locked_first";
+        detailSortExplicit = false;
+        if (needReload) {
+          loadDetail({ notifyRoute: true });
+        } else {
+          renderDetailActionBar();
+          renderDetailList();
+        }
+      });
+      mount.querySelector("#btn-det-open-filter")?.addEventListener("click", () => {
+        openFilterSheet({
+          title: t("progress.filter_title"),
+          groups: [
+            {
+              key: "filter",
+              label: t("progress.filter_status"),
+              options: ["all", "locked", "earned", "hidden", "pinned"].map((f) => ({
+                id: f,
+                label: t(`trophies.filter_${f}`),
+                meta: f === "pinned" && s.pinned_count > 0 ? String(s.pinned_count) : "",
+              })),
+            },
+            {
+              key: "grade",
+              label: t("trophies.sort_grade"),
+              options: [
+                { id: "", label: t("trophies.filter_all") },
+                ...GRADES.map((g) => ({
+                  id: g,
+                  label: t(`trophies.grade_${g}`),
+                  meta: `${s.counts?.[g]?.earned || 0}/${s.counts?.[g]?.total || 0}`,
+                })),
+              ],
+            },
+            {
+              key: "sort",
+              label: t("trophies.sort_locked_first"),
+              options: ["locked_first", "default", "earned", "grade"].map((so) => ({
+                id: so,
+                label: t(`trophies.sort_${so}`),
+              })),
+            },
+          ],
+          initial: { filter: detailFilter, grade: detailGrade, sort: detailSort },
+          defaults: { filter: "all", grade: "", sort: "locked_first" },
+          onApply: (vals) => {
+            const needReload = vals.filter !== detailFilter || vals.sort !== detailSort;
+            detailFilter = vals.filter || "all";
+            detailGrade = vals.grade || "";
+            detailSort = vals.sort || "locked_first";
+            detailSortExplicit = detailSort !== "locked_first";
+            if (needReload) {
+              loadDetail({ notifyRoute: true });
+            } else {
+              renderDetailActionBar();
+              renderDetailList();
+            }
+          },
+        });
+      });
+    }
+
+    const hasMoreActions = Boolean(s.title_id || lockedHiddenCount > 0);
+    containerEl.innerHTML = `
+      <div class="ed-page tr-detail-page">
+        <div class="ed-sticky-head">
+          <div class="pv-nav-bar">
+            <button type="button" class="pv-back-link" id="btn-trophies-back" aria-label="${esc(t("trophies.back_list"))}">
+              ${uiIcons.back}
+              <span class="pv-back-text">${esc(t("trophies.back_list"))}</span>
+            </button>
+            <div class="pv-nav-center tr-det-title-group">
+              <span class="pv-nav-game-title">${esc(s.name)}</span>
+              <span class="tr-det-pct tabular-num">${s.progress_pct}% · ${s.earned_count}/${s.total_count}</span>
+            </div>
+            ${
+              hasMoreActions
+                ? `<div class="pv-more-anchor" id="tr-more-anchor">
+                     <button type="button" class="pv-icon-action" id="btn-tr-more" aria-label="${esc(t("progress.more_menu"))}" aria-expanded="false">
+                       ${uiIcons.more}
+                     </button>
+                   </div>`
+                : ""
+            }
+          </div>
+
+          <div class="pv-line-track tr-det-bar">
+            <div class="pv-line-fill" style="width:${s.progress_pct}%"></div>
+          </div>
+
+          ${
+            s.has_dlc && Array.isArray(s.groups) && s.groups.length > 1
+              ? `<nav class="ed-tabs" role="tablist" aria-label="Trophy Groups">
+                   <button type="button" class="ed-tab ${detailGroup === "all" ? "active" : ""}" data-group="all" role="tab" aria-selected="${detailGroup === "all" ? "true" : "false"}">
+                     <span>${esc(t("trophies.group_all"))}</span>
+                     <span class="ed-tab-num tabular-num">${s.progress_pct}%</span>
+                   </button>
+                   ${s.groups
+                     .map(
+                       (grp) => `
+                       <button type="button" class="ed-tab ${detailGroup === grp.id ? "active" : ""}" data-group="${esc(grp.id)}" role="tab" aria-selected="${detailGroup === grp.id ? "true" : "false"}">
+                         <span>${esc(grp.is_base ? t("trophies.group_base") : grp.name || grp.id)}</span>
+                         <span class="ed-tab-num tabular-num">${grp.earned_count}/${grp.total_count}</span>
+                       </button>`
+                     )
+                     .join("")}
+                 </nav>`
+              : ""
+          }
+
+          <div id="detail-action-mount"></div>
+        </div>
         <div id="detail-list-mount"></div>
       </div>`;
 
     containerEl.querySelector("#btn-trophies-back")?.addEventListener("click", () => {
+      closeDetMoreMenu();
       detailSetId = null;
       detailData = null;
       detailGrade = "";
       detailQuery = "";
       detailFilter = "all";
       detailGroup = "all";
+      detSearchOpen = false;
       detailSortExplicit = false;
       loadOverview({ notifyRoute: true });
     });
 
-    containerEl.querySelector("#btn-goto-game")?.addEventListener("click", () => {
-      if (s.title_id) navigateToGame?.(s.title_id);
-    });
-
-    containerEl.querySelector("#btn-goto-media")?.addEventListener("click", () => {
-      if (s.title_id) navigateToMedia?.(s.title_id);
-    });
-
-    containerEl.querySelectorAll("[data-grade-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const g = btn.dataset.gradeFilter;
-        detailGrade = detailGrade === g ? "" : g;
-        containerEl.querySelectorAll("[data-grade-filter]").forEach((b) => {
-          const on = b.dataset.gradeFilter === detailGrade;
-          b.classList.toggle("active", on);
-          b.setAttribute("aria-pressed", on ? "true" : "false");
-        });
-        renderDetailList();
-      });
+    containerEl.querySelector("#btn-tr-more")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (detMoreOpen) closeDetMoreMenu();
+      else {
+        detMoreOpen = true;
+        renderDetMorePopover();
+      }
     });
 
     containerEl.querySelectorAll("[data-group]").forEach((btn) => {
@@ -937,47 +1163,7 @@ export function createTrophiesView({
       });
     });
 
-    containerEl.querySelector("#detail-search-input")?.addEventListener("input", (e) => {
-      detailQuery = e.target.value;
-      renderDetailList();
-    });
-
-    containerEl.querySelectorAll("[data-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextF = btn.dataset.filter;
-        if (nextF === detailFilter) return;
-        detailFilter = nextF;
-        loadDetail({ notifyRoute: true });
-      });
-    });
-
-    containerEl.querySelector("#detail-sort-select")?.addEventListener("change", (e) => {
-      detailSort = e.target.value;
-      detailSortExplicit = true;
-      loadDetail({ notifyRoute: true });
-    });
-
-    containerEl.querySelector("#btn-bulk-reveal")?.addEventListener("click", () => {
-      const uid = activeUid();
-      const lockedHidden = (detailData.trophies || []).filter((x) => x.hidden && !x.earned);
-      const revSet = loadRevealedSet(uid, s.np_comm_id);
-      const revealAll = lockedHidden.some((x) => !revSet.has(Number(x.trophy_id)));
-      for (const item of lockedHidden) {
-        if (revealAll) revSet.add(Number(item.trophy_id));
-        else revSet.delete(Number(item.trophy_id));
-      }
-      saveRevealedSet(uid, s.np_comm_id, revSet);
-
-      const listMount = containerEl.querySelector("#detail-list-mount");
-      if (listMount) {
-        for (const item of lockedHidden) {
-          const rowEl = listMount.querySelector(`.trophy-row[data-trophy-id="${item.trophy_id}"]`);
-          if (rowEl) patchRowRevealInPlace(rowEl, item, revealAll);
-        }
-      }
-      updateBulkRevealButton();
-    });
-
+    renderDetailActionBar();
     renderDetailList();
   }
 

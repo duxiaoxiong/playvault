@@ -1,5 +1,4 @@
-/** Web Connection Onboarding & Diagnostics Modal (Standalone FTP & optional PS5Upload). */
-
+/** PS5 connection settings and pairing. */
 import { api } from "../api.js";
 import { uiIcons } from "../icons.js";
 import { t } from "../i18n.js";
@@ -8,310 +7,339 @@ import { esc, showToast } from "../utils.js";
 
 let activeClose = null;
 
+function pairFeedback(res) {
+  const reason = res?.reason || res?.state;
+  const messages = {
+    disabled: "disabled", reachable: "reachable", paired: "paired",
+    awaiting_code: "awaiting_code", not_paired: "not_paired",
+    pairing_required: "pairing_required", pairing_closed: "pairing_closed",
+    console_did_not_request_code: "no_code", pairing_code_rejected: "code_rejected",
+    pairing_expired: "expired", identity_mismatch: "identity_mismatch",
+    wrong_peer: "identity_mismatch", identity_missing: "identity_mismatch",
+    protocol_incompatible: "protocol_incompatible", version_mismatch: "protocol_incompatible",
+    unsupported_method: "protocol_incompatible", probe_missing: "probe_missing",
+    invalid_code: "invalid_code", invalid_console_key: "invalid_key",
+    connection_refused: "refused", timeout: "timeout",
+  };
+  if (reason === "invalid_address") return t("conn.ip_invalid");
+  const key = messages[reason] || messages[res?.state] || "unreachable";
+  return t(`conn.helper_state_${key}`, { sec: res?.expires_in_sec || 55 });
+}
+
 export async function openConnectionModal({ initial = null, onSaved, onCancel } = {}) {
   const root = document.getElementById("modal-root");
   if (!root) return;
-  if (activeClose) activeClose(false);
-
+  activeClose?.(false);
   const ac = new AbortController();
   let closed = false;
-
-  let cfg = initial;
-  if (!cfg) {
-    try {
-      cfg = await api.getConnection();
-    } catch {
-      cfg = {
-        configured: false,
-        provider: "ftp",
-        console_addr: "",
-        ftp_port: 2121,
-        ftp_user: "anonymous",
-        has_ftp_pass: false,
-        engine_url: "",
-      };
-    }
-  }
-  if (closed) return;
-
-  const state = {
-    provider: cfg.provider === "ps5upload" ? "ps5upload" : "ftp",
-    console_addr: cfg.console_addr || "",
-    ftp_port: cfg.ftp_port || 2121,
-    ftp_user: cfg.ftp_user || "anonymous",
-    ftp_pass: "",
-    clear_ftp_pass: false,
-    has_ftp_pass: Boolean(cfg.has_ftp_pass),
-    engine_url: cfg.engine_url || "",
-    testing: false,
-    saving: false,
-    banner: null,
+  let busy = "";
+  let pairSession = null;
+  let paired = false;
+  let confirmForget = false;
+  let feedback = null;
+  const $ = (selector) => root.querySelector(selector);
+  const cancelPair = () => {
+    if (!pairSession) return;
+    const session = pairSession;
+    pairSession = null;
+    api.cancelHelperPair(session).catch(() => {});
   };
-
-  const close = (notifyCancel = true) => {
+  const close = (notify = true) => {
     if (closed) return;
     closed = true;
     activeClose = null;
+    cancelPair();
     ac.abort();
     removeOverlay("conn-modal");
     root.innerHTML = "";
-    if (notifyCancel) onCancel?.();
+    if (notify) onCancel?.();
   };
   activeClose = close;
 
-  const syncInputsToState = () => {
-    const addrEl = root.querySelector("#conn-ip");
-    const portEl = root.querySelector("#conn-ftp-port");
-    const userEl = root.querySelector("#conn-ftp-user");
-    const passEl = root.querySelector("#conn-ftp-pass");
-    const clearEl = root.querySelector("#conn-clear-pass");
-    const engEl = root.querySelector("#conn-engine-url");
-    if (addrEl) state.console_addr = addrEl.value.trim();
-    if (portEl) state.ftp_port = Number(portEl.value) || 2121;
-    if (userEl) state.ftp_user = userEl.value.trim() || "anonymous";
-    if (passEl) state.ftp_pass = passEl.value;
-    if (clearEl) state.clear_ftp_pass = Boolean(clearEl.checked);
-    if (engEl) state.engine_url = engEl.value.trim();
-  };
-
-  const renderBannerAndButtons = () => {
-    const bannerEl = root.querySelector("#conn-banner-slot");
-    if (bannerEl) {
-      bannerEl.innerHTML = state.banner
-        ? `<div class="form-banner ${state.banner.kind}">${esc(state.banner.text)}</div>`
-        : "";
+  let cfg;
+  try {
+    cfg = initial ?? await api.getConnection({ signal: ac.signal });
+  } catch (err) {
+    if (!closed) {
+      showToast(t("conn.load_failed"));
+      close();
     }
-    const testBtn = root.querySelector("#conn-test");
-    const saveBtn = root.querySelector("#conn-save");
-    if (testBtn) {
-      testBtn.disabled = state.testing || state.saving;
-      testBtn.textContent = state.testing ? t("conn.testing") : t("conn.test_btn");
-    }
-    if (saveBtn) {
-      saveBtn.disabled = state.testing || state.saving;
-      saveBtn.textContent = state.saving ? t("conn.saving") : t("conn.save_btn");
-    }
-  };
+    return;
+  }
+  if (closed) return;
+  paired = Boolean(cfg.helper_identity?.paired);
 
-  const buildPayload = () => {
-    syncInputsToState();
-    const payload = {
-      provider: state.provider,
-      console_addr: state.console_addr,
-      ftp_port: Math.max(1, Math.min(65535, Number(state.ftp_port) || 2121)),
-      ftp_user: state.ftp_user || "anonymous",
-      ftp_pass: state.clear_ftp_pass
-        ? ""
-        : state.ftp_pass !== ""
-          ? state.ftp_pass
-          : state.has_ftp_pass
-            ? null
-            : "",
-      clear_ftp_pass: state.clear_ftp_pass,
-      engine_url: state.engine_url,
-    };
-    if (!payload.console_addr) {
-      state.banner = { kind: "error", text: t("conn.ip_required") };
-      renderBannerAndButtons();
-      root.querySelector("#conn-ip")?.focus();
-      return null;
-    }
-    if (payload.provider === "ps5upload" && !payload.engine_url) {
-      state.banner = { kind: "error", text: t("conn.engine_required") };
-      renderBannerAndButtons();
-      root.querySelector("#conn-engine-url")?.focus();
-      return null;
-    }
-    return payload;
-  };
+  const field = (id, key, props) => `
+    <label class="field-group" for="${id}">
+      <span class="field-label">${esc(t(key))}</span>
+      <input id="${id}" class="glass-input" ${props} />
+    </label>`;
 
-  const render = () => {
-    if (closed) return;
-    const isFtp = state.provider === "ftp";
-    root.innerHTML = `
-      <div class="modal-backdrop" id="conn-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true" aria-label="${esc(t("conn.title"))}">
-          <div class="modal-head">
-            <div>
-              <div class="modal-title">${esc(t("conn.title"))}</div>
-              <div class="modal-sub">${esc(t("conn.subtitle"))}</div>
-            </div>
-            <button type="button" class="icon-btn" id="conn-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
-          </div>
-
-          <form class="modal-body" id="conn-form" novalidate>
-            <div class="mode-grid">
-              <button type="button" class="mode-card ${isFtp ? "active" : ""}" data-provider="ftp">
-                <div class="mode-card-head">
-                  <strong>${esc(t("conn.mode_ftp"))}</strong>
-                  <span class="pill ps5">${esc(t("conn.mode_ftp_badge"))}</span>
-                </div>
-                <div class="mode-card-desc">${esc(t("conn.mode_ftp_desc"))}</div>
-              </button>
-
-              <button type="button" class="mode-card ${!isFtp ? "active" : ""}" data-provider="ps5upload">
-                <div class="mode-card-head">
-                  <strong>${esc(t("conn.mode_ps5upload"))}</strong>
-                  <span class="pill">${esc(t("conn.mode_ps5upload_badge"))}</span>
-                </div>
-                <div class="mode-card-desc">${esc(t("conn.mode_ps5upload_desc"))}</div>
-              </button>
-            </div>
-
-            <div class="form-grid">
-              <label class="field-group ${isFtp ? "" : "field-span-2"}">
-                <span class="field-label">${esc(t("conn.ip"))}</span>
-                <input id="conn-ip" class="glass-input" type="text" inputmode="decimal" placeholder="192.168.50.2"
-                       value="${esc(state.console_addr)}" />
-              </label>
-
-              ${
-                isFtp
-                  ? `<div class="field-group">
-                      <span class="field-label">${esc(t("conn.ftp_port"))}</span>
-                      <div style="display:flex;gap:6px;align-items:center">
-                        <input id="conn-ftp-port" class="glass-input tabular" type="number" inputmode="numeric" min="1" max="65535"
-                               value="${esc(state.ftp_port)}" />
-                      </div>
-                      <div class="port-presets">
-                        <button type="button" class="filter-pill btn-xs ${Number(state.ftp_port) === 2121 ? "active" : ""}" data-preset-port="2121">${esc(t("conn.port_ftpsrv"))}</button>
-                        <button type="button" class="filter-pill btn-xs ${Number(state.ftp_port) === 1337 ? "active" : ""}" data-preset-port="1337">${esc(t("conn.port_etahen"))}</button>
-                      </div>
-                    </div>
-                    <label class="field-group">
-                      <span class="field-label">${esc(t("conn.ftp_user"))}</span>
-                      <input id="conn-ftp-user" class="glass-input" type="text" placeholder="anonymous"
-                             value="${esc(state.ftp_user)}" />
-                    </label>
-                    <div class="field-group">
-                      <span class="field-label">${esc(t("conn.ftp_pass"))}</span>
-                      <input id="conn-ftp-pass" class="glass-input" type="password"
-                             placeholder="${esc(state.has_ftp_pass ? t("conn.ftp_pass_saved") : t("conn.ftp_pass_empty"))}"
-                             value="${esc(state.ftp_pass)}" ${state.clear_ftp_pass ? "disabled" : ""} />
-                      ${
-                        state.has_ftp_pass
-                          ? `<label class="checkbox-inline">
-                              <input type="checkbox" id="conn-clear-pass" ${state.clear_ftp_pass ? "checked" : ""} />
-                              <span>${esc(t("conn.ftp_pass_clear"))}</span>
-                            </label>`
-                          : ""
-                      }
-                    </div>`
-                  : `<label class="field-group field-span-2">
-                      <span class="field-label">${esc(t("conn.engine_url"))}</span>
-                      <input id="conn-engine-url" class="glass-input" type="url" placeholder="http://127.0.0.1:19113"
-                             value="${esc(state.engine_url)}" />
-                    </label>`
-              }
-            </div>
-
-            <div id="conn-banner-slot">
-              ${state.banner ? `<div class="form-banner ${state.banner.kind}">${esc(state.banner.text)}</div>` : ""}
-            </div>
-
-            <div class="modal-actions modal-actions-split">
-              <button type="button" class="btn-glass" id="conn-later">${esc(t("conn.cancel_btn"))}</button>
-              <div style="display:flex;gap:10px;flex-wrap:wrap">
-                <button type="button" class="btn-glass" id="conn-test" ${state.testing || state.saving ? "disabled" : ""}>
-                  ${esc(state.testing ? t("conn.testing") : t("conn.test_btn"))}
-                </button>
-                <button type="submit" class="btn-primary-ps" id="conn-save" ${state.saving || state.testing ? "disabled" : ""}>
-                  ${esc(state.saving ? t("conn.saving") : t("conn.save_btn"))}
-                </button>
-              </div>
-            </div>
-          </form>
+  root.innerHTML = `
+    <div class="modal-backdrop" id="conn-backdrop">
+      <div class="modal-card connection-settings" role="dialog" aria-modal="true" aria-label="${esc(t("conn.title"))}">
+        <div class="modal-head">
+          <div class="modal-title">${esc(t("conn.title"))}</div>
+          <button type="button" class="icon-btn" id="conn-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
         </div>
+        <form class="modal-body" id="conn-form" novalidate>
+          <fieldset id="conn-fields" class="conn-fields">
+            <div class="form-grid">
+              ${field("conn-ip", "conn.ip", `type="text" autocapitalize="off" spellcheck="false" placeholder="192.168.1.50" value="${esc(cfg.console_addr || "")}"`)}
+              <label class="field-group" for="conn-provider">
+                <span class="field-label">${esc(t("conn.sync_provider"))}</span>
+                <select class="glass-input" id="conn-provider">
+                  <option value="ava1" ${cfg.provider === "ava1" ? "selected" : ""}>${esc(t("conn.mode_ava1"))}</option>
+                  <option value="ftp" ${cfg.provider === "ava1" ? "" : "selected"}>${esc(t("conn.mode_ftp"))}</option>
+                </select>
+              </label>
+            </div>
+            <section id="conn-helper-fields" class="conn-section" hidden>
+              <p class="settings-note" id="conn-helper-instructions">${esc(t("conn.mode_ava1_desc"))}</p>
+              <div class="conn-pair-row">
+                <span id="conn-pair-state"></span>
+                <button type="button" class="btn-glass btn-xs" id="conn-helper-pair">${esc(t("conn.helper_pair_btn"))}</button>
+              </div>
+              <div class="conn-pair-code" id="conn-pairing" hidden>
+                ${field("conn-pair-code", "conn.helper_code_label", 'type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6"')}
+                <div class="conn-buttons">
+                  <button type="button" class="btn-primary-ps btn-xs" id="conn-pair-confirm">${esc(t("conn.helper_confirm_btn"))}</button>
+                  <button type="button" class="btn-glass btn-xs" id="conn-pair-cancel">${esc(t("conn.helper_cancel_pair_btn"))}</button>
+                </div>
+              </div>
+              <details class="settings-details" id="conn-helper-advanced">
+                <summary>${esc(t("conn.advanced"))}</summary>
+                ${field("conn-ava1-port", "conn.helper_port", `type="number" inputmode="numeric" min="1" max="65535" value="${esc(cfg.ava1_port || 9120)}"`)}
+                ${field("conn-trusted-key", "conn.helper_trusted_key_label", 'type="text" autocomplete="off" spellcheck="false" maxlength="64"')}
+                <p class="settings-note">${esc(t("conn.helper_trusted_key_hint"))}</p>
+                <div class="conn-buttons">
+                  <button type="button" class="btn-glass btn-xs" id="conn-helper-pair-key">${esc(t("conn.helper_trusted_key_toggle"))}</button>
+                  <button type="button" class="btn-glass btn-xs" id="conn-helper-forget">${esc(t("conn.helper_forget_btn"))}</button>
+                </div>
+                <div class="form-banner warn-box" id="conn-forget-confirm" hidden>
+                  ${esc(t("conn.helper_forget_confirm"))}
+                  <div class="conn-buttons">
+                    <button type="button" class="btn-danger-ghost btn-xs" id="conn-helper-forget-yes">${esc(t("common.confirm"))}</button>
+                    <button type="button" class="btn-glass btn-xs" id="conn-helper-forget-no">${esc(t("common.cancel"))}</button>
+                  </div>
+                </div>
+              </details>
+            </section>
+            <section id="conn-ftp-fields" class="conn-section" hidden>
+              ${field("conn-ftp-port", "conn.ftp_port", `type="number" inputmode="numeric" min="1" max="65535" value="${esc(cfg.ftp_port || 2121)}"`)}
+              <p class="settings-note">${esc(t("conn.mode_ftp_desc"))}</p>
+              <details class="settings-details" id="conn-ftp-advanced">
+                <summary>${esc(t("conn.advanced"))}</summary>
+                <div class="form-grid">
+                  ${field("conn-ftp-user", "conn.ftp_user", `type="text" placeholder="anonymous" value="${esc(cfg.ftp_user || "")}"`)}
+                  ${field("conn-ftp-pass", "conn.ftp_pass", `type="password" autocomplete="new-password" placeholder="${esc(t(cfg.has_ftp_pass ? "conn.ftp_pass_saved" : "conn.ftp_pass_empty"))}"`)}
+                </div>
+                ${cfg.has_ftp_pass ? `<label class="checkbox-inline"><input type="checkbox" id="conn-clear-pass" /><span>${esc(t("conn.ftp_pass_clear"))}</span></label>` : ""}
+                ${field("conn-save-root", "conn.ftp_save_root", `type="text" value="${esc(cfg.ftp_save_root || "")}"`)}
+                <p class="settings-note">${esc(t("conn.ftp_save_hint"))}</p>
+                ${field("conn-ftp-helper-port", "conn.ftp_helper_port", `type="number" inputmode="numeric" min="0" max="65535" value="${esc(cfg.ava1_port || 0)}"`)}
+              </details>
+            </section>
+          </fieldset>
+          <div id="conn-banner-slot" aria-live="polite"></div>
+          <div class="modal-actions modal-actions-split">
+            <button type="button" class="btn-glass" id="conn-later">${esc(t("common.cancel"))}</button>
+            <div class="conn-buttons">
+              <button type="button" class="btn-glass" id="conn-test">${esc(t("conn.test_btn"))}</button>
+              <button type="submit" class="btn-primary-ps" id="conn-save">${esc(t("conn.save_btn"))}</button>
+            </div>
+          </div>
+        </form>
       </div>
-    `;
+    </div>`;
 
-    pushOverlay({ id: "conn-modal", container: root.querySelector(".modal-card"), onClose: () => close(true) });
+  const provider = () => $("#conn-provider").value;
+  const refresh = () => {
+    if (closed) return;
+    const helper = provider() === "ava1";
+    $("#conn-helper-fields").hidden = !helper;
+    $("#conn-ftp-fields").hidden = helper;
+    $("#conn-pairing").hidden = !pairSession;
+    $("#conn-helper-instructions").hidden = paired || Boolean(pairSession);
+    $("#conn-pair-state").textContent = t(paired ? "conn.pair_saved" : "conn.pair_first");
+    $("#conn-helper-pair").hidden = paired || Boolean(pairSession);
+    $("#conn-helper-pair").textContent = t(busy === "pair" ? "conn.helper_pairing" : "conn.helper_pair_btn");
+    $("#conn-helper-forget").hidden = !paired || confirmForget;
+    $("#conn-helper-pair-key").disabled = Boolean(pairSession);
+    $("#conn-forget-confirm").hidden = !confirmForget;
+    $("#conn-fields").disabled = Boolean(busy);
+    $("#conn-test").disabled = Boolean(busy || pairSession);
+    $("#conn-save").disabled = Boolean(busy || pairSession);
+    $("#conn-test").textContent = t(busy === "test" ? "conn.testing" : "conn.test_btn");
+    $("#conn-save").textContent = t(busy === "save" ? "conn.saving" : "conn.save_btn");
+    $("#conn-banner-slot").innerHTML = feedback ? `<div class="form-banner ${feedback.kind}">${esc(feedback.text)}</div>` : "";
+  };
 
-    root.querySelector("#conn-close")?.addEventListener("click", () => close(true));
-    root.querySelector("#conn-later")?.addEventListener("click", () => close(true));
-    root.querySelector("#conn-backdrop")?.addEventListener("click", (e) => {
-      if (e.target.id === "conn-backdrop") close(true);
+  const fail = (key, input) => {
+    feedback = { kind: "error", text: t(key) };
+    if (input.closest("#conn-helper-advanced, #conn-ftp-advanced")) input.closest("details").open = true;
+    refresh();
+    input.focus();
+    return null;
+  };
+
+  const readPort = (selector, min = 1) => {
+    const el = $(selector);
+    const port = Number(el.value);
+    if (!el.value.trim() || !Number.isInteger(port) || port < min || port > 65535) return fail("conn.port_invalid", el);
+    return port;
+  };
+
+  const readConnection = () => {
+    const console_addr = $("#conn-ip").value.trim();
+    if (!console_addr) return fail("conn.ip_required", $("#conn-ip"));
+    const mode = provider();
+    const portSelector = mode === "ava1" ? "#conn-ava1-port" : "#conn-ftp-helper-port";
+    const ava1_port = readPort(portSelector, mode === "ava1" ? 1 : 0);
+    if (ava1_port === null) return null;
+    return { console_addr, provider: mode, ava1_port };
+  };
+
+  const payloadForSave = () => {
+    const conn = readConnection();
+    if (!conn) return null;
+    const ftp_port = conn.provider === "ftp" ? readPort("#conn-ftp-port") : (cfg.ftp_port || 2121);
+    if (ftp_port === null) return null;
+    const ftp = conn.provider === "ftp";
+    const clear = ftp && Boolean($("#conn-clear-pass")?.checked);
+    return {
+      ...conn, ftp_port,
+      ftp_user: (ftp ? $("#conn-ftp-user").value.trim() : cfg.ftp_user) || "anonymous",
+      ftp_pass: ftp ? (clear ? "" : $("#conn-ftp-pass").value || (cfg.has_ftp_pass ? null : "")) : null,
+      clear_ftp_pass: clear,
+      ...(ftp ? { ftp_save_root: $("#conn-save-root").value.trim() } : {}),
+    };
+  };
+
+  const act = async (kind, action) => {
+    if (busy || closed) return;
+    busy = kind;
+    feedback = null;
+    refresh();
+    try {
+      await action();
+    } catch (err) {
+      if (!closed && err?.name !== "AbortError") feedback = { kind: "error", text: err.message };
+    } finally {
+      busy = "";
+      refresh();
+    }
+  };
+
+  const acceptPair = (res) => {
+    if (closed) {
+      if (res.session_id) api.cancelHelperPair(res.session_id).catch(() => {});
+      return;
+    }
+    pairSession = res.state === "awaiting_code" ? res.session_id : null;
+    if (res.state === "paired") paired = true;
+    feedback = { kind: res.state === "paired" ? "ok" : "warn", text: pairFeedback(res) };
+  };
+
+  const startPair = (withKey = false) => {
+    const conn = readConnection();
+    if (!conn) return;
+    const key = withKey ? $("#conn-trusted-key").value.trim() : "";
+    if (withKey && !/^[0-9a-f]{64}$/i.test(key)) return fail("conn.helper_state_invalid_key", $("#conn-trusted-key"));
+    void act("pair", async () => {
+      // Let a late start return its ID so a dialog already closed can cancel it.
+      acceptPair(await api.startHelperPair({ ...conn, ...(key ? { console_key: key } : {}) }));
+    }).then(() => {
+      if (!closed && pairSession) $("#conn-pair-code").focus();
     });
+  };
 
-    root.querySelectorAll("[data-provider]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        syncInputsToState();
-        state.provider = btn.dataset.provider;
-        state.banner = null;
-        render();
-      });
-    });
-
-    root.querySelectorAll("[data-preset-port]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        syncInputsToState();
-        state.ftp_port = Number(btn.dataset.presetPort);
-        const portInput = root.querySelector("#conn-ftp-port");
-        if (portInput) portInput.value = String(state.ftp_port);
-        root.querySelectorAll("[data-preset-port]").forEach((b) =>
-          b.classList.toggle("active", Number(b.dataset.presetPort) === state.ftp_port)
-        );
-      });
-    });
-
-    root.querySelector("#conn-clear-pass")?.addEventListener("change", (e) => {
-      state.clear_ftp_pass = Boolean(e.target.checked);
-      const passInput = root.querySelector("#conn-ftp-pass");
-      if (passInput) {
-        passInput.disabled = state.clear_ftp_pass;
-        if (state.clear_ftp_pass) {
-          passInput.value = "";
-          state.ftp_pass = "";
-        }
-      }
-    });
-
-    root.querySelector("#conn-test")?.addEventListener("click", async () => {
-      const payload = buildPayload();
-      if (!payload) return;
-      state.testing = true;
-      state.banner = null;
-      renderBannerAndButtons();
-      try {
-        const res = await api.testConnection(payload);
-        if (closed) return;
-        if (res.ok) {
-          const names = (res.profiles || []).map((p) => p.username).filter(Boolean);
-          const usersTxt = names.length ? t("conn.test_users", { names: names.join(", ") }) : "";
-          state.banner = { kind: "ok", text: t("conn.test_ok", { ms: res.latency_ms, users: usersTxt }) };
-        } else {
-          state.banner = { kind: "error", text: t("conn.test_fail", { detail: res.detail || "unreachable" }) };
-        }
-      } catch (err) {
-        if (closed) return;
-        state.banner = { kind: "error", text: t("conn.test_fail", { detail: err.message }) };
-      } finally {
-        state.testing = false;
-        if (!closed) renderBannerAndButtons();
-      }
-    });
-
-    root.querySelector("#conn-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const payload = buildPayload();
-      if (!payload) return;
-      state.saving = true;
-      state.banner = null;
-      renderBannerAndButtons();
-      try {
-        await api.updateConnection(payload);
-        if (closed) return;
-        showToast(t("conn.saved_sync"));
-        close(false);
-        onSaved?.();
-      } catch (err) {
-        if (closed) return;
-        state.saving = false;
-        state.banner = { kind: "error", text: err.message };
-        renderBannerAndButtons();
+  const check = () => {
+    if (pairSession) return;
+    const payload = payloadForSave();
+    if (!payload) return;
+    void act("test", async () => {
+      const res = await api.testConnection(payload, { signal: ac.signal });
+      if (closed) return;
+      if (res.ok) {
+        if (payload.provider === "ava1") paired = true;
+        const names = (res.profiles || []).map((p) => p.username).filter(Boolean);
+        feedback = { kind: "ok", text: names.length ? t("conn.test_connected_users", { names: names.join(", ") }) : t("conn.test_connected") };
+      } else {
+        const detail = res.detail || "";
+        if (payload.provider === "ava1" && /^(not_paired|pairing_required|pairing_closed)$/.test(detail)) paired = false;
+        feedback = {
+          kind: "error",
+          text: payload.provider === "ava1" ? pairFeedback({ reason: detail })
+            : /(?:530|incorrect login|authentication)/i.test(detail) ? t("conn.ftp_login_failed")
+              : res.checks?.tcp_auth ? t("conn.ftp_access_failed") : t("conn.ftp_unreachable"),
+        };
       }
     });
   };
 
-  render();
+  pushOverlay({ id: "conn-modal", container: $(".modal-card"), onClose: () => close() });
+  $("#conn-close").onclick = () => close();
+  $("#conn-later").onclick = () => close();
+  $("#conn-backdrop").onclick = (e) => { if (e.target.id === "conn-backdrop") close(); };
+  $("#conn-provider").onchange = () => {
+    cancelPair();
+    confirmForget = false;
+    feedback = null;
+    refresh();
+  };
+  $("#conn-ip").addEventListener("input", () => { cancelPair(); feedback = null; refresh(); });
+  $("#conn-ava1-port").addEventListener("input", () => { cancelPair(); feedback = null; refresh(); });
+  $("#conn-ftp-port").addEventListener("input", () => { feedback = null; refresh(); });
+  $("#conn-clear-pass")?.addEventListener("change", (event) => {
+    $("#conn-ftp-pass").disabled = event.currentTarget.checked;
+  });
+  $("#conn-helper-pair").onclick = () => startPair();
+  $("#conn-helper-pair-key").onclick = () => startPair(true);
+  $("#conn-pair-cancel").onclick = () => { cancelPair(); feedback = null; refresh(); };
+  $("#conn-pair-confirm").onclick = () => {
+    const codeInput = $("#conn-pair-code");
+    const code = codeInput.value.trim();
+    if (!/^[0-9]{6}$/.test(code)) return fail("conn.helper_state_invalid_code", codeInput);
+    if (!pairSession) return;
+    codeInput.value = "";
+    void act("pair", async () => {
+      const session_id = pairSession;
+      const res = await api.confirmHelperPair({ session_id, code }, { signal: ac.signal });
+      acceptPair(res);
+    });
+  };
+  $("#conn-pair-code").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("#conn-pair-confirm").click();
+    }
+  });
+  $("#conn-helper-forget").onclick = () => { confirmForget = true; refresh(); };
+  $("#conn-helper-forget-no").onclick = () => { confirmForget = false; refresh(); };
+  $("#conn-helper-forget-yes").onclick = () => {
+    void act("forget", async () => {
+      await api.forgetHelperPeer({ signal: ac.signal });
+      if (closed) return;
+      cancelPair();
+      paired = false;
+      confirmForget = false;
+      feedback = { kind: "warn", text: t("conn.helper_forgot") };
+    });
+  };
+  $("#conn-test").onclick = check;
+  $("#conn-form").onsubmit = (e) => {
+    e.preventDefault();
+    if (pairSession) return;
+    const payload = payloadForSave();
+    if (!payload) return;
+    void act("save", async () => {
+      await api.updateConnection(payload, { signal: ac.signal });
+      if (closed) return;
+      showToast(t("conn.saved_sync"));
+      close(false);
+      onSaved?.();
+    });
+  };
+  refresh();
 }

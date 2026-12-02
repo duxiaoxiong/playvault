@@ -6,15 +6,17 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 PORT = int(os.environ.get("PORT", "19120"))
-ENGINE_URL = os.environ.get("ENGINE", "").rstrip("/")
 CONSOLE_ADDR = os.environ.get("CONSOLE", "").strip()
-PROVIDER = os.environ.get("PROVIDER", "").strip().lower()
+SYNC_PROVIDER = os.environ.get("SYNC_PROVIDER", "ftp").strip().lower()
 FTP_PORT = int(os.environ.get("FTP_PORT", "2121"))
 FTP_USER = os.environ.get("FTP_USER", "anonymous")
 FTP_PASS = os.environ.get("FTP_PASS", "")
+FTP_SAVE_ROOT = os.environ.get("FTP_SAVE_ROOT", "").strip()
+AVA1_PORT = int(os.environ.get("AVA1_PORT", "0"))
+SAVE_EXPORT_ENGINE = os.environ.get("SAVE_EXPORT_ENGINE", "").strip()
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "").strip()
 
 VALID_UI_THEMES = (
@@ -46,7 +48,6 @@ STORAGE_PROFILES = {
 }
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-ENGINE_DATA_DIR = Path(os.environ.get("ENGINE_DATA", "/engine-data"))
 FRONTEND_DIR = Path(os.environ.get("FRONTEND_DIR", str(Path(__file__).resolve().parent.parent / "frontend")))
 
 DB_PATH = DATA_DIR / "playvault.db"
@@ -59,10 +60,6 @@ MEDIA_DIR = DATA_DIR / "media"
 SCREENSHOTS_DIR = MEDIA_DIR / "screenshots"
 VIDEOS_DIR = MEDIA_DIR / "videos"
 THUMBS_DIR = MEDIA_DIR / "thumbs"
-
-TMP_ENGINE_SUBDIR = "playvault_tmp"
-TMP_REMOTE_ROOT = f"/data/{TMP_ENGINE_SUBDIR}"
-TMP_LOCAL_ROOT = ENGINE_DATA_DIR / TMP_ENGINE_SUBDIR
 
 STATUS_POLL_SEC = int(os.environ.get("STATUS_POLL_SEC", "60"))
 DEFAULT_SYNC_INTERVAL_SEC = int(os.environ.get("SYNC_INTERVAL_SEC", "1800"))

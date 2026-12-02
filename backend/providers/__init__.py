@@ -1,4 +1,4 @@
-"""Pluggable console access providers (standalone FTP or optional ps5upload-engine)."""
+"""Direct console access via FTP."""
 
 from .base import ConsoleProvider, ProviderError
 from .factory import create_provider, get_connection_config

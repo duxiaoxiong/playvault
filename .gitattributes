@@ -1,0 +1,2 @@
+# Preserve empty trailing columns in the imported hash tables.
+backend/parsers/gta6save/hashdb/*.tsv whitespace=-blank-at-eol

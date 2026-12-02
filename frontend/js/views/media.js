@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { uiIcons } from "../icons.js";
 import { t } from "../i18n.js";
 import { dayLabel, esc, formatDuration, showToast } from "../utils.js";
+import { openFilterSheet } from "../components/filter_sheet.js";
 import { openLightbox } from "../components/lightbox.js";
 
 const PAGE_SIZE = 90;
@@ -17,6 +18,7 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
 
   let batchMode = false;
   let batchConfirmScope = ""; // "" | "nas" | "ps5" | "both"
+  let mobileSearchOpen = false;
   const selectedIds = new Set();
 
   let items = [];
@@ -58,96 +60,212 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
     const thumb = item.thumb_url || (item.kind === "screenshot" ? item.file_url : "");
     const isConsoleOnly = item.availability === "console_only";
     const isLiteShot = item.kind === "screenshot" && item.archive_quality === "lite" && item.archived;
+    const tags = [];
+    if (isConsoleOnly) tags.push(t("media.badge_console"));
+    if (isLiteShot) tags.push(t("media.badge_lite_shot"));
+    const showName = !titleId && item.game_name;
+    const showFoot = showName || item.favorited || tags.length > 0;
 
     return `
       <div
-        class="media-card ${batchMode ? "batch-selectable" : ""} ${isSelected ? "batch-selected" : ""}"
+        class="media-tile ${batchMode ? "batch-selectable" : ""} ${isSelected ? "batch-selected" : ""}"
         role="button"
         tabindex="0"
         data-media-idx="${idx}"
         data-media-id="${esc(item.id)}"
         aria-label="${esc(item.filename)}"
       >
+        <div class="media-card ${batchMode ? "batch-selectable" : ""} ${isSelected ? "batch-selected" : ""}">
+          ${
+            thumb
+              ? `<img src="${esc(thumb)}" alt="${esc(item.filename)}" loading="lazy" />`
+              : `<div class="media-thumb-placeholder">
+                   ${uiIcons.film}
+                   <span>${esc(item.game_name || item.filename)}</span>
+                 </div>`
+          }
+          ${
+            batchMode
+              ? `<span class="media-select-check ${isSelected ? "checked" : ""}" aria-hidden="true">${
+                  isSelected ? uiIcons.check : ""
+                }</span>`
+              : ""
+          }
+          ${
+            item.kind === "video"
+              ? `<span class="media-duration-badge">${uiIcons.play} ${
+                  item.duration_sec > 0
+                    ? esc(formatDuration(item.duration_sec))
+                    : esc(t("media.duration_unknown"))
+                }</span>`
+              : ""
+          }
+        </div>
         ${
-          thumb
-            ? `<img src="${esc(thumb)}" alt="${esc(item.filename)}" loading="lazy" />`
-            : `<div class="media-thumb-placeholder">
-                 ${uiIcons.film}
-                 <span>${esc(item.game_name || item.filename)}</span>
+          showFoot
+            ? `<div class="media-tile-foot">
+                 <span class="media-tile-name">${esc(showName ? item.game_name : "")}</span>
+                 <span class="media-tile-meta">
+                   ${tags.length ? `<span class="media-tile-tag">${esc(tags.join(" · "))}</span>` : ""}
+                   ${item.favorited ? `<span class="media-tile-star" aria-label="${esc(t("lb.faved"))}">${uiIcons.star(true)}</span>` : ""}
+                 </span>
                </div>`
-        }
-        ${
-          batchMode
-            ? `<span class="media-select-check ${isSelected ? "checked" : ""}" aria-hidden="true">${
-                isSelected ? uiIcons.check : ""
-              }</span>`
             : ""
         }
-        <div class="media-badges-tl">
-          ${
-            item.favorited
-              ? `<span class="media-badge fav">${uiIcons.star(true)}</span>`
-              : ""
-          }
-          ${
-            isConsoleOnly
-              ? `<span class="media-badge console-only">${esc(t("media.badge_console"))}</span>`
-              : ""
-          }
-          ${
-            isLiteShot
-              ? `<span class="media-badge lite-shot">${esc(t("media.badge_lite_shot"))}</span>`
-              : ""
-          }
-        </div>
-        ${
-          item.kind === "video"
-            ? `<span class="media-duration-badge">${uiIcons.play} ${
-                item.duration_sec > 0
-                  ? esc(formatDuration(item.duration_sec))
-                  : esc(t("media.duration_unknown"))
-              }</span>`
-            : ""
-        }
-        <div class="media-caption">
-          <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(
-            item.game_name
-          )}</div>
-        </div>
       </div>`;
   }
 
   function renderGamesRail() {
     if (!containerEl) return;
-    const rail = containerEl.querySelector("#media-games-rail");
-    if (!rail) return;
-    const keepLeft = rail.scrollLeft;
+    renderActionBar();
+  }
 
-    rail.innerHTML = `
-      <button type="button" class="filter-pill ${titleId === "" ? "active" : ""}" data-mgame="">
-        ${esc(t("media.all_games"))}
-      </button>
-      ${games
-        .map(
-          (g) => `
-          <button type="button" class="filter-pill ${titleId === g.title_id ? "active" : ""}" data-mgame="${esc(
-            g.title_id
-          )}">
-            ${g.icon_url ? `<img src="${esc(g.icon_url)}" alt="" />` : ""}
-            <span>${esc(g.name)}</span>
-            <span style="opacity:0.6;font-size:11px">${g.count}</span>
-          </button>`
-        )
-        .join("")}`;
+  function activeGameName() {
+    if (!titleId) return "";
+    return games.find((g) => g.title_id === titleId)?.name || titleId;
+  }
 
-    rail.scrollLeft = keepLeft;
-    rail.querySelectorAll("[data-mgame]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextTid = btn.dataset.mgame;
-        if (nextTid === titleId) return;
-        titleId = nextTid;
+  function renderActionBar() {
+    const mount = containerEl?.querySelector("#media-action-mount");
+    if (!mount) return;
+
+    if (mobileSearchOpen) {
+      mount.innerHTML = `
+        <div class="pv-action-bar is-searching">
+          <div class="pv-search-inline-full">
+            <span class="pv-search-ico">${uiIcons.search}</span>
+            <input type="search" id="media-search-input" class="pv-search-field"
+                   value="${esc(searchQ)}" placeholder="${esc(t("media.search_placeholder"))}" enterkeyhint="search" />
+            <button type="button" class="pv-icon-action" id="btn-media-close-search" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+          </div>
+        </div>`;
+      bindActionBarEvents();
+      mount.querySelector("#media-search-input")?.focus();
+      return;
+    }
+
+    const filterParts = [];
+    if (titleId) filterParts.push(activeGameName());
+    if (avail !== "all") filterParts.push(t(`media.avail_${avail}`));
+    if (sort !== "newest") filterParts.push(t(`media.sort_${sort}`));
+    const hasFilter = filterParts.length > 0;
+
+    mount.innerHTML = `
+      <div class="pv-action-bar">
+        <div class="pv-action-left">
+          ${
+            hasFilter
+              ? `<button type="button" class="pv-active-tag" id="btn-media-clear-filter">
+                   <span>${esc(filterParts.join(" · "))}</span>
+                   <span class="pv-active-tag-x" aria-hidden="true">×</span>
+                 </button>`
+              : `<span class="pv-bar-count">${esc(t("media.all_games"))}</span>`
+          }
+        </div>
+        <div class="pv-action-right">
+          <div class="pv-search-desktop">
+            <span class="pv-search-ico">${uiIcons.search}</span>
+            <input type="search" id="media-search-input" class="pv-search-field"
+                   value="${esc(searchQ)}" placeholder="${esc(t("media.search_placeholder"))}" enterkeyhint="search" />
+          </div>
+          <button type="button" class="pv-icon-action pv-mobile-only ${searchQ ? "has-dot" : ""}" id="btn-media-open-search" aria-label="${esc(t("media.search_placeholder"))}">
+            ${uiIcons.search}
+          </button>
+          <button type="button" class="pv-filter-btn ${hasFilter ? "has-active" : ""}" id="btn-media-open-filter">
+            ${uiIcons.filter}
+            <span>${esc(t("progress.filter_btn"))}</span>
+            ${hasFilter ? `<span class="pv-active-dot" aria-hidden="true"></span>` : ""}
+          </button>
+          <button type="button" class="pv-icon-action ${batchMode ? "is-active-icon" : ""}" id="btn-media-batch"
+                  title="${esc(batchMode ? t("media.batch_exit") : t("media.batch_enter"))}"
+                  aria-label="${esc(batchMode ? t("media.batch_exit") : t("media.batch_enter"))}">
+            ${uiIcons.checkSquare}
+          </button>
+        </div>
+      </div>`;
+    bindActionBarEvents();
+  }
+
+  function exitBatchOnFilterChange() {
+    if (batchMode) {
+      batchMode = false;
+      batchConfirmScope = "";
+      selectedIds.clear();
+    }
+  }
+
+  function bindActionBarEvents() {
+    const mount = containerEl?.querySelector("#media-action-mount");
+    if (!mount) return;
+
+    mount.querySelector("#btn-media-open-search")?.addEventListener("click", () => {
+      mobileSearchOpen = true;
+      renderActionBar();
+    });
+    mount.querySelector("#btn-media-close-search")?.addEventListener("click", () => {
+      mobileSearchOpen = false;
+      if (searchQ) {
+        searchQ = "";
         loadMedia({ reset: true, notifyRoute: true });
+      } else {
+        renderActionBar();
+      }
+    });
+    mount.querySelector("#media-search-input")?.addEventListener("input", (e) => {
+      searchQ = e.target.value;
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => {
+        loadMedia({ reset: true, notifyRoute: true });
+      }, 220);
+    });
+    mount.querySelector("#btn-media-clear-filter")?.addEventListener("click", () => {
+      titleId = "";
+      avail = "all";
+      sort = "newest";
+      exitBatchOnFilterChange();
+      loadMedia({ reset: true, notifyRoute: true });
+    });
+    mount.querySelector("#btn-media-open-filter")?.addEventListener("click", () => {
+      openFilterSheet({
+        title: t("progress.filter_title"),
+        groups: [
+          {
+            key: "titleId",
+            label: t("nav.games"),
+            options: [
+              { id: "", label: t("media.all_games") },
+              ...games.map((g) => ({ id: g.title_id, label: g.name, meta: String(g.count) })),
+            ],
+          },
+          {
+            key: "avail",
+            label: t("media.avail_all"),
+            options: ["all", "local", "console"].map((a) => ({ id: a, label: t(`media.avail_${a}`) })),
+          },
+          {
+            key: "sort",
+            label: t("media.sort_newest"),
+            options: ["newest", "oldest", "size"].map((s) => ({ id: s, label: t(`media.sort_${s}`) })),
+          },
+        ],
+        initial: { titleId, avail, sort },
+        defaults: { titleId: "", avail: "all", sort: "newest" },
+        onApply: (vals) => {
+          titleId = vals.titleId || "";
+          avail = vals.avail || "all";
+          sort = vals.sort || "newest";
+          exitBatchOnFilterChange();
+          loadMedia({ reset: true, notifyRoute: true });
+        },
       });
+    });
+    mount.querySelector("#btn-media-batch")?.addEventListener("click", () => {
+      batchMode = !batchMode;
+      batchConfirmScope = "";
+      if (!batchMode) selectedIds.clear();
+      renderActionBar();
+      renderBatchBar();
+      renderGrid();
     });
   }
 
@@ -156,10 +274,8 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
     const bar = containerEl.querySelector("#media-batch-bar");
     const toggleBtn = containerEl.querySelector("#btn-media-batch");
     if (toggleBtn) {
-      toggleBtn.classList.toggle("active", batchMode);
-      toggleBtn.innerHTML = `${uiIcons.checkSquare} <span>${esc(
-        batchMode ? t("media.batch_exit") : t("media.batch_enter")
-      )}</span>`;
+      toggleBtn.classList.toggle("is-active-icon", batchMode);
+      toggleBtn.setAttribute("title", batchMode ? t("media.batch_exit") : t("media.batch_enter"));
     }
     if (!bar) return;
     if (!batchMode) {
@@ -248,11 +364,12 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
 
   function syncGridSelections() {
     if (!containerEl) return;
-    containerEl.querySelectorAll(".media-card[data-media-id]").forEach((card) => {
-      const id = card.dataset.mediaId;
+    containerEl.querySelectorAll(".media-tile[data-media-id]").forEach((tile) => {
+      const id = tile.dataset.mediaId;
       const isSel = selectedIds.has(id);
-      card.classList.toggle("batch-selected", isSel);
-      const chk = card.querySelector(".media-select-check");
+      tile.classList.toggle("batch-selected", isSel);
+      tile.querySelector(".media-card")?.classList.toggle("batch-selected", isSel);
+      const chk = tile.querySelector(".media-select-check");
       if (chk) {
         chk.classList.toggle("checked", isSel);
         chk.innerHTML = isSel ? uiIcons.check : "";
@@ -348,7 +465,7 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
 
     gridMount.innerHTML = html;
 
-    gridMount.querySelectorAll(".media-card[data-media-idx]").forEach((card) => {
+    gridMount.querySelectorAll(".media-tile[data-media-idx]").forEach((card) => {
       const activate = () => {
         const idx = Number(card.dataset.mediaIdx);
         const item = items[idx];
@@ -392,64 +509,26 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
     if (!containerEl) return;
     shellMounted = true;
     containerEl.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:16px">
-        <div class="media-toolbar-top">
-          <div class="filter-pills" id="media-mode-pills">
-            ${["all", "screenshot", "video", "fav"]
-              .map(
-                (m) =>
-                  `<button type="button" class="filter-pill ${mode === m ? "active" : ""}" data-mmode="${m}">${esc(
-                    t(`media.mode_${m}`)
-                  )}</button>`
-              )
-              .join("")}
-          </div>
-
-          <div class="media-controls-right">
-            <div class="search-field search-field-sm">
-              <span class="search-field-icon">${uiIcons.search}</span>
-              <input
-                type="search"
-                class="glass-input search-input"
-                id="media-search-input"
-                value="${esc(searchQ)}"
-                placeholder="${esc(t("media.search_placeholder"))}"
-              />
-            </div>
-
-            <select class="glass-select toolbar-select" id="media-avail-select" aria-label="Availability">
-              ${["all", "local", "console"]
+      <div class="ed-page">
+        <div class="ed-sticky-head">
+          <div class="ed-tabs-row">
+            <nav class="ed-tabs" id="media-mode-pills" role="tablist">
+              ${["all", "screenshot", "video", "fav"]
                 .map(
-                  (a) =>
-                    `<option value="${a}" ${avail === a ? "selected" : ""}>${esc(
-                      t(`media.avail_${a}`)
-                    )}</option>`
+                  (m) =>
+                    `<button type="button" role="tab" aria-selected="${mode === m ? "true" : "false"}"
+                             class="ed-tab ${mode === m ? "active" : ""}" data-mmode="${m}">${esc(
+                      t(`media.mode_${m}`)
+                    )}</button>`
                 )
                 .join("")}
-            </select>
-
-            <select class="glass-select toolbar-select" id="media-sort-select" aria-label="Sort media">
-              ${["newest", "oldest", "size"]
-                .map(
-                  (so) =>
-                    `<option value="${so}" ${sort === so ? "selected" : ""}>${esc(
-                      t(`media.sort_${so}`)
-                    )}</option>`
-                )
-                .join("")}
-            </select>
-
-            <button type="button" class="filter-pill ${batchMode ? "active" : ""}" id="btn-media-batch">
-              ${uiIcons.checkSquare}
-              <span>${esc(batchMode ? t("media.batch_exit") : t("media.batch_enter"))}</span>
-            </button>
-
-            <div style="font-size:13px;color:var(--text-dim);font-weight:600" id="media-total-count"></div>
+            </nav>
+            <span class="section-sub tabular-num" id="media-total-count"></span>
           </div>
+
+          <div id="media-action-mount"></div>
+          <div class="media-batch-bar" id="media-batch-bar" style="display:none"></div>
         </div>
-
-        <div class="media-games-rail" id="media-games-rail"></div>
-        <div class="media-batch-bar" id="media-batch-bar" style="display:none"></div>
         <div id="media-grid-mount"></div>
       </div>`;
 
@@ -458,38 +537,17 @@ export function createMediaView({ setHeroBackdrop, onRouteChange, getStatusData 
         const nextM = btn.dataset.mmode;
         if (nextM === mode) return;
         mode = nextM;
+        exitBatchOnFilterChange();
         containerEl.querySelectorAll("[data-mmode]").forEach((b) => {
-          b.classList.toggle("active", b.dataset.mmode === mode);
+          const isAct = b.dataset.mmode === mode;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-selected", isAct ? "true" : "false");
         });
         loadMedia({ reset: true, notifyRoute: true });
       });
     });
 
-    containerEl.querySelector("#media-search-input")?.addEventListener("input", (e) => {
-      searchQ = e.target.value;
-      clearTimeout(searchDebounce);
-      searchDebounce = setTimeout(() => {
-        loadMedia({ reset: true, notifyRoute: true });
-      }, 220);
-    });
-
-    containerEl.querySelector("#media-avail-select")?.addEventListener("change", (e) => {
-      avail = e.target.value;
-      loadMedia({ reset: true, notifyRoute: true });
-    });
-
-    containerEl.querySelector("#media-sort-select")?.addEventListener("change", (e) => {
-      sort = e.target.value;
-      loadMedia({ reset: true, notifyRoute: true });
-    });
-
-    containerEl.querySelector("#btn-media-batch")?.addEventListener("click", () => {
-      batchMode = !batchMode;
-      batchConfirmScope = "";
-      if (!batchMode) selectedIds.clear();
-      renderBatchBar();
-      renderGrid();
-    });
+    renderActionBar();
   }
 
   async function loadMedia({ reset = true, notifyRoute = false } = {}) {

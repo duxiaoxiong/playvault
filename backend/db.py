@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS trophies (
     name TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
     target_value TEXT NOT NULL DEFAULT '',
+    uds_stat_id TEXT NOT NULL DEFAULT '',
     icon_path TEXT NOT NULL DEFAULT '',
     earned INTEGER NOT NULL DEFAULT 0,
     earned_at INTEGER NOT NULL DEFAULT 0,
@@ -140,7 +141,41 @@ CREATE TABLE IF NOT EXISTS user_trophies (
     earned INTEGER NOT NULL DEFAULT 0,
     earned_at INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
+    progress_value INTEGER NOT NULL DEFAULT 0,
+    progress_updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (uid, np_comm_id, trophy_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_game_progress (
+    uid INTEGER NOT NULL,
+    title_id TEXT NOT NULL,
+    np_comm_id TEXT NOT NULL DEFAULT '',
+    events_mtime INTEGER NOT NULL DEFAULT 0,
+    events_size INTEGER NOT NULL DEFAULT 0,
+    stats_mtime INTEGER NOT NULL DEFAULT 0,
+    stats_size INTEGER NOT NULL DEFAULT 0,
+    main_stats_json TEXT NOT NULL DEFAULT '{}',
+    uds_stats_json TEXT NOT NULL DEFAULT '{}',
+    event_count INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (uid, title_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_game_saves (
+    uid INTEGER NOT NULL,
+    title_id TEXT NOT NULL,
+    slot_name TEXT NOT NULL,
+    slot_index INTEGER NOT NULL DEFAULT 0,
+    kind INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL DEFAULT '',
+    completion_pct REAL NOT NULL DEFAULT 0,
+    saved_at INTEGER NOT NULL DEFAULT 0,
+    is_autosave INTEGER NOT NULL DEFAULT 0,
+    uncompressed_size INTEGER NOT NULL DEFAULT 0,
+    source_file TEXT NOT NULL DEFAULT '',
+    decoded_json TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (uid, title_id, slot_name)
 );
 
 CREATE TABLE IF NOT EXISTS media (
@@ -288,6 +323,10 @@ def init_db() -> None:
         _ensure_column(conn, "trophy_sets", "ucp_parse_ver", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "trophies", "group_id", "TEXT NOT NULL DEFAULT '0000'")
         _ensure_column(conn, "trophies", "target_value", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "trophies", "uds_stat_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "user_trophies", "progress_value", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "user_trophies", "progress_updated_at", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "user_game_saves", "decoded_json", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "media", "archive_quality", "TEXT NOT NULL DEFAULT 'full'")
 
         for k, v in _DEFAULT_SETTINGS.items():

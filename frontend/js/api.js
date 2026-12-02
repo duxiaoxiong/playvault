@@ -209,7 +209,7 @@ async function request(url, options = {}) {
   }
   if (!res.ok) {
     const msg = (data && (data.detail || data.error)) || `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return data;
 }
@@ -223,16 +223,46 @@ export const api = {
       body: JSON.stringify({ pin }),
       skipPinPrompt: true,
     }),
-  getConnection: () => request("/api/connection"),
-  updateConnection: (payload) =>
-    request("/api/connection", { method: "PUT", body: JSON.stringify(payload) }),
-  testConnection: (payload) =>
-    request("/api/connection/test", { method: "POST", body: JSON.stringify(payload), timeoutMs: 30000 }),
+  getConnection: (opts = {}) => request("/api/connection", opts),
+  updateConnection: (payload, opts = {}) =>
+    request("/api/connection", { method: "PUT", body: JSON.stringify(payload), ...opts }),
+  testConnection: (payload, opts = {}) =>
+    request("/api/connection/test", { method: "POST", body: JSON.stringify(payload), timeoutMs: 30000, ...opts }),
+  checkHelper: (payload, opts = {}) =>
+    request("/api/helper/check", { method: "POST", body: JSON.stringify(payload), timeoutMs: 25000, ...opts }),
+  startHelperPair: (payload, opts = {}) =>
+    request("/api/helper/pair/start", { method: "POST", body: JSON.stringify(payload), timeoutMs: 25000, ...opts }),
+  confirmHelperPair: (payload, opts = {}) =>
+    request("/api/helper/pair/confirm", { method: "POST", body: JSON.stringify(payload), timeoutMs: 25000, ...opts }),
+  cancelHelperPair: (sessionId = null) =>
+    request("/api/helper/pair/cancel", {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId }),
+      timeoutMs: 8000,
+      skipPinPrompt: true,
+    }),
+  forgetHelperPeer: (opts = {}) =>
+    request("/api/helper/forget", { method: "POST", timeoutMs: 10000, ...opts }),
   selectProfile: (uid) =>
     request("/api/profile/select", { method: "POST", body: JSON.stringify({ uid }) }),
   renameProfile: (uid, username) =>
     request("/api/profile/rename", { method: "POST", body: JSON.stringify({ uid, username }) }),
   getGames: (opts = {}) => request(withUid("/api/games", opts.uid), opts),
+  getGameProgress: (titleId, opts = {}) =>
+    request(withUid(`/api/games/${encodeURIComponent(titleId)}/progress`, opts.uid), opts),
+  scanGameSaves: (titleId, opts = {}) =>
+    request(withUid(`/api/games/${encodeURIComponent(titleId)}/saves/scan`, opts.uid), {
+      method: "POST",
+      timeoutMs: 120000,
+      ...opts,
+    }),
+  importGameSave: (titleId, uid, file) =>
+    request(withUid(`/api/games/${encodeURIComponent(titleId)}/saves/import`, uid), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+      timeoutMs: 180000,
+    }),
   pinGame: (titleId, pinned) =>
     request(withUid(`/api/games/${encodeURIComponent(titleId)}/pin`), {
       method: "POST",

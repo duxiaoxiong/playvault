@@ -9,3 +9,14 @@ data/
 *.db-wal
 *.db-shm
 .pytest_cache/
+docker-compose.local.yaml
+.env
+game_assets/
+tools/ps5upload-snapshot/
+
+# AVA1 probe artifacts and private pairing state
+tools/ava1-probe/target/
+playvault-identity
+playvault-identity.lock
+playvault-peers
+playvault-peers.lock

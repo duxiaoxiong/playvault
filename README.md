@@ -2,49 +2,88 @@
 
 A sleek, self-hosted personal PlayStation 5 hub — archiving playtime, Sony trophies, HDR JPEG-XR screenshots, and MP4 captures locally, inspired by the PS5 Home Screen glass UI.
 
-**Standalone in 2.2:** Works out of the box against a jailbroken PS5's built-in FTP server (`ftpsrv :2121` or `etaHEN :1337`) with zero extra daemon dependencies. Optionally integrates with [`ps5upload-engine`](https://github.com/GoldHEN/ps5_upload) if you already run it for live running-game telemetry.
+**Requirements:** PlayVault runs on a computer or NAS with Docker. Live sync requires a compatible homebrew-enabled PS5 running an FTP server or a compatible AVA1 helper. Stock consoles do not provide either service.
 
 ---
 
 ## Features / 功能特性
 
-- **Zero-Dependency FTP Provider (`ftpsrv` / `etaHEN`)**: Serialized single-connection FTP client with fast offline TCP probe, circuit breaker, `MLSD` + `LIST` fallback, gentle large-file pacing, and multi-user profile discovery (`/user/home/*/username.dat`).
-- **Games & Playtime (游玩)**: Merges Sony `app.db` (`tbl_iconinfo_*`) playtime and local/helper history, caches `icon0.png` and `pic0.png` hero artwork, and checks `PRAGMA quick_check` before reading PS5 SQLite databases.
+- **Direct FTP Sync**: Uses the FTP server already running on your PS5 to read the game library, trophies, captures, and local profiles.
+- **Games & Playtime (游玩)**: Reads recorded playtime from Sony `app.db`, checks its integrity, and caches game artwork.
 - **Trophies (奖杯)**: Parses `/user/trophy2/nobackup/conf/*/TROPHY.UCP` and per-user `TRPTITLE.DAT`, extracts trophy icons, computes official Sony Trophy Level (1–999), and toggles hidden trophy spoilers.
 - **HDR Captures & Lossless Video Streaming (媒体)**: Tone-maps `.jxr` (PQ / BT.2020) screenshots to BT.709 JPEGs, normalizes PS5 ring-buffer MP4/WebM `start_time` losslessly (`ffmpeg -c copy`), supports Range streaming (`206`), favorites, on-demand video streaming in `Lite` mode, and two-step confirmed PS5 storage cleanup.
 - **Three Storage Profiles (空间策略档案)**:
   - **Lite (轻量)**: Screenshots resized to max 1920px (`1080p`); videos indexed & poster-thumbnailed only (streamed on demand; up to 2 GB temp cache).
   - **Balanced (平衡, default)**: Full-res JPEGs, auto-archived videos, 10 GB LRU eviction cap (favorites never evicted).
   - **Full Archive (完整归档)**: Full-res JPEGs and unlimited local video retention (`VIDEO_CACHE_LIMIT_MB=0`).
-- **Web Onboarding & Optional `ADMIN_PIN`**: Configure & test PS5 IP / FTP port from the browser UI on first run; set `ADMIN_PIN` to lock settings, sync, favorite, launch, and delete behind a clean PIN prompt while leaving browsing open.
+- **Web Onboarding & Optional `ADMIN_PIN`**: Configure and test the PS5 connection from the browser. Set `ADMIN_PIN` to protect changes while leaving browsing open.
 - **7 PlayStation Themes (including PS5 Glacier White), Bilingual UI & Auto Cache-Busting**: Switch between 6 dark OLED glass themes (`Midnight Blue`, `Cosmic Red`, `Galactic Purple`, `Emerald Cyber`, `Obsidian Gold`, `Pure OLED`) plus light `PS5 Glacier White` (`ps5-white`), frosted liquid-glass mobile dock, Chinese/English UI, PWA `manifest.webmanifest`, and versioned static asset URLs (`/v/<rev>/...`) preventing stale browser JS/CSS caches after upgrades.
 
 ---
 
 ## Quick Start (Docker Compose)
 
-1. Copy [`docker-compose.example.yml`](./docker-compose.example.yml) to `docker-compose.yml`:
+Run PlayVault on a device that can reach the PS5 over the network: a Linux PC or mini PC with Docker, a Mac or Windows PC with Docker Desktop running Linux containers, or a Docker-capable NAS. For automatic syncing, leave that device and Docker running. An everyday computer is fine if you only need PlayVault while it is awake.
+
+1. Keep your PS5 awake and start your preferred connection service: an existing FTP server or the [PS5Upload console helper](#ava1-console-helper). Note the PS5 IP address and the service port.
+2. Save [`docker-compose.example.yml`](./docker-compose.example.yml) in a folder of your choice and run this command from that folder:
    ```bash
-   cp docker-compose.example.yml docker-compose.yml
-   docker compose up -d
+   docker compose -f docker-compose.example.yml up -d
    ```
-2. Open `http://<host-ip>:19120` in your browser.
-3. On first launch, PlayVault prompts for your **PS5 IP address** and **FTP port** (`2121` for `ftpsrv`, `1337` for `etaHEN`), lets you run **Test Connection**, and starts syncing cleanly.
+3. Open `http://localhost:19120` on the same device, or `http://<playvault-device-ip>:19120` from another device on your network.
+4. In PlayVault, open **Storage & Connection**, enter the **PS5 IP address**, and choose **FTP** or **PS5 console helper**. For FTP, enter the port and any configured credentials. For the helper, follow the pairing prompt. Select **Test Connection**, then save and sync.
+
+The example stores the database, artwork, and archived media in the `data` folder next to the Compose file. To use a different disk or a connected external drive, replace the host side of the `./data:/data` mount with a writable directory on that disk. Keep the container side as `/data`.
+
+### Connection troubleshooting / 连接排查
+
+PlayVault connects from the device running Docker. That device must be able to reach the PS5, even if the browser is running on a different network. Keep FTP on your local network.
+
+| Test result | What to do |
+|---|---|
+| Connection refused | Confirm FTP is running on the PS5 and use the port it reports. |
+| Connection timed out | Check that the PS5 is awake, the IP is current, and the PlayVault device can reach the console's network. |
+| FTP login rejected | Check the username and password configured on the PS5's FTP server. |
+| Login works, but library data cannot be read | Check that the FTP server exposes the console directories PlayVault needs, including `/user/home`, `/user/appmeta`, and `/user/av_contents` for captures. |
+
+**中文速查：** PlayVault 可装在电脑或 NAS。PS5 启动已有的 FTP 服务，或使用 PS5Upload 的主机助手。网页打开「存储与连接」，填 PS5 地址、选连接方式，再测试并保存。用 FTP 无需 PS5Upload；用主机助手同步资料无需在电脑上运行 PS5Upload。
+
+## GTA VI saves
+
+After syncing your profile and game library, open **GTA VI → Progress → ⋯ → Import save file**. PlayVault accepts a readable GTA VI story save file (`SARC*` or `memory.dat`) or a ZIP containing these files, up to 16 MiB. Import works offline, keeps newer versions of the same slot, and updates the PlayVault library only. A copy of an unopened PS5 system save container is not an importable story file.
+
+### GTA VI save export folder
+
+If your PS5 already publishes **readable** story save files over FTP, set **FTP save export folder** in PlayVault's connection settings. Use `<folder>/<8-digit user ID in hex>/PPSA38500/` for that profile's files. PlayVault supports `SARC0000`–style filenames, `memory.dat`, and readable `.asav` or `.zip` files. Publish completed files under their final names. PlayVault checks them during normal sync and offers a **Refresh Saves** action on the progress page. Unchanged files that report a timestamp are skipped, and imports preserve newer local snapshots.
+
+This folder is an input to PlayVault. FTP sync shows recorded game activity and the last successfully imported progress. It does not extract protected PS5 system save containers, detect live game exits, or launch games remotely.
+
+### GTA VI automatic refresh over AVA1
+
+The standard PS5Upload console helper handles library and media sync. To also refresh GTA VI saves automatically with the standard helper, set `SAVE_EXPORT_ENGINE` to your existing PS5Upload HTTP engine, for example `http://192.0.2.20:19113`. With the game closed, choose **Refresh Saves** or let PlayVault check on reconnect, confirmed game exit, or scheduled sync. You can import a file manually without the engine.
+
+### Optional GTA VI images
+
+The progress page and compendium work without an image pack. If you have one, place the `characters`, `weapons`, and `vehicles` folders in `data/game_assets/PPSA38500/`, where `data` is the directory mounted at `/data`. Keep that directory when upgrading.
+
+See [GTA VI save format and data sources](docs/GTA6-SAVE-FORMAT.md) for parser and catalog credits.
 
 ---
 
 ## Configuration / 环境变量
 
-All connection settings can be edited in the Web UI (stored in SQLite `data/playvault.db` and overriding env defaults) or pre-seeded via environment variables:
+FTP connection settings can be edited in the Web UI (stored in SQLite `data/playvault.db` and overriding environment defaults). The following variables can be set in Compose:
 
 | Variable | Default | Description |
 |---|---|---|
-| `PROVIDER` | auto (`ps5upload` if `ENGINE` set, else `ftp`) | `ftp` (standalone) or `ps5upload` (optional helper) |
 | `CONSOLE` | `""` | PS5 LAN IP (optional at boot; configurable in Web UI) |
+| `SYNC_PROVIDER` | `ftp` | Default sync method: `ftp` or `ava1` |
 | `FTP_PORT` | `2121` | PS5 FTP port (`2121` for `ftpsrv`, `1337` for `etaHEN`) |
 | `FTP_USER` | `anonymous` | FTP username |
 | `FTP_PASS` | `""` | FTP password |
-| `ENGINE` | `""` | Optional `ps5upload-engine` URL (e.g. `http://127.0.0.1:19113`) |
+| `FTP_SAVE_ROOT` | `""` | Optional absolute FTP path to readable GTA VI save exports |
+| `AVA1_PORT` | `0` | Optional PS5 helper port (usually `9120`); `0` disables the helper status check |
+| `SAVE_EXPORT_ENGINE` | `""` | Optional existing PS5Upload HTTP engine URL for automatic GTA VI save export |
 | `ADMIN_PIN` | `""` | Optional PIN protecting mutating endpoints (`X-Admin-Pin`) |
 | `STATUS_POLL_SEC` | `60` | Console reachability check cadence |
 | `SYNC_INTERVAL_SEC` | `1800` | Periodic fallback sync cadence (`0` = event/manual only) |
@@ -56,9 +95,38 @@ All connection settings can be edited in the Web UI (stored in SQLite `data/play
 ## Local Build & Tests
 
 ```bash
-# Deploy to NAS (example script)
-./scripts/deploy.sh
+# Build and start from the repository
+docker compose up -d --build
 
 # Run parser, mock-FTP provider, storage profile & API auth tests
+python3 -m pip install -r requirements.txt
 python3 -m unittest discover -s tests -v
+cargo test --locked --manifest-path tools/ava1-probe/Cargo.toml
 ```
+
+### AVA1 console helper
+
+The bundled [read-only AVA1 probe](tools/ava1-probe/README.md) can read status and activity directly
+from a compatible PS5Upload AVA1 helper already started in a supported homebrew environment (stock
+consoles are not supported). FTP remains the default and works without a helper.
+
+Choose **PS5Upload helper** in **Storage & Connection**, enter the PS5 address,
+and follow the pairing prompt. The usual helper port is `9120`; change it in
+advanced settings if needed. Test the connection, then save.
+
+This mode syncs PS5 profiles and available avatars, games, official playtime, game activity, trophy progress, screenshots, and videos without FTP or the PS5Upload HTTP engine. To free console space, use **Storage & Connection → PS5 cleanup** to preview and confirm the removal of fully archived screenshots and videos. Remote game launch is unavailable in this mode.
+
+Alternatively, pair from a private terminal (replace the example IP):
+
+```sh
+docker compose -f docker-compose.example.yml exec playvault playvault-ava1-probe pair 192.0.2.10:9120 /data/ava1
+```
+
+If the helper admits devices without showing a code, see the probe guide for setup with a verified
+public key. The next status poll exposes separate `helper` and `console_online` fields in
+`GET /api/status`. The `online` field reports reachability through the selected sync method.
+
+See the [standalone architecture plan (中文)](docs/standalone-architecture.zh-CN.md) and the
+[upstream helper verification, licensing & first-time setup guide (中文)](docs/ava1-helper-distribution.zh-CN.md)
+for pinned upstream provenance, SHA-256 digests, GPL-3.0 compliance prerequisites, and first-time
+connection steps.

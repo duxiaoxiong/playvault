@@ -1,0 +1,12 @@
+.git
+**/__pycache__/
+.venv
+venv
+data
+**/game_assets
+docker-compose.local.yaml
+.env
+tools/ps5upload-snapshot
+tools/ava1-probe/target
+**/playvault-identity*
+**/playvault-peers*

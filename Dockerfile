@@ -1,3 +1,10 @@
+FROM rust:1.89-bookworm AS ava1-build
+
+WORKDIR /build
+COPY tools/ava1-probe/Cargo.toml tools/ava1-probe/Cargo.lock ./
+COPY tools/ava1-probe/src ./src
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release
+
 FROM python:3.11-slim
 
 RUN apt-get update && \
@@ -11,6 +18,8 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY backend /app/backend
 COPY frontend /app/frontend
+COPY --from=ava1-build /build/target/release/playvault-ava1-probe /usr/local/bin/
+COPY tools/ava1-probe/LICENSE-ava1-MIT /usr/local/share/licenses/playvault/ava1-MIT
 
 EXPOSE 19120
 

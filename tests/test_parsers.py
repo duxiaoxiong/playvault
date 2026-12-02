@@ -182,6 +182,7 @@ class TestParsers(unittest.TestCase):
             self.assertNotIn("NPXS40075", rows)
             self.assertEqual(rows["PPSA38500"]["playtime_seconds"], 11686)
             self.assertEqual(rows["PPSA38500"]["last_played_at"], 1795786457)
+            self.assertEqual(parse_appdb(dbp, uid=290597008), {})
             self.assertTrue(verify_sqlite_integrity(dbp))
 
     def test_appdb_integrity_rejects_corrupt(self) -> None:
@@ -275,6 +276,91 @@ class TestParsers(unittest.TestCase):
             self.assertEqual(parsed["trophies"][0]["group_id"], "0000")
             self.assertEqual(parsed["trophies"][1]["group_id"], "0001")
             self.assertEqual(parsed["trophies"][1]["target_value"], "50")
+
+
+class UdsAndAsavParserTests(unittest.TestCase):
+    def test_parse_uds_stats_sha256_verified_and_corrupt_rejected(self) -> None:
+        from backend.parsers.uds import parse_uds_stats
+
+        # Build a minimal valid USTD inner stream (2 pages = 2048 bytes)
+        stream = bytearray(2048)
+        stream[0:4] = b"USTD"
+        stream[0x30:0x39] = b"NPWR21085"
+        indx_off = 0x100
+        sdef_off = indx_off + 16 + 2 * 0x50
+        vloc_off = sdef_off + 0x40
+        stream[indx_off : indx_off + 4] = b"INDX"
+        # Entry 0: stat_id=176 float 32.67 at vloc+0x10
+        struct.pack_into(">I", stream, indx_off + 16, 176)
+        struct.pack_into(">Q", stream, indx_off + 16 + 0x20, 0x10)
+        # Entry 1: stat_id=577 int32 59 at vloc+0x40
+        struct.pack_into(">I", stream, indx_off + 16 + 0x50, 577)
+        struct.pack_into(">Q", stream, indx_off + 16 + 0x50 + 0x20, 0x40)
+        stream[sdef_off : sdef_off + 4] = b"SDEF"
+        stream[vloc_off : vloc_off + 4] = b"VLOC"
+        # VLOC entry 0 (float 32.67)
+        v0 = vloc_off + 0x10
+        stream[v0] = ord("f")
+        struct.pack_into(">I", stream, v0 + 4, 4)
+        struct.pack_into(">f", stream, v0 + 8, 32.67)
+        struct.pack_into(">Q", stream, v0 + 0x20, (1795966102 + 62135596800) * 1_000_000)
+        # VLOC entry 1 (int32 59)
+        v1 = vloc_off + 0x40
+        stream[v1] = ord("i")
+        struct.pack_into(">I", stream, v1 + 4, 4)
+        struct.pack_into(">i", stream, v1 + 8, 59)
+        struct.pack_into(">Q", stream, v1 + 0x20, (1795966102 + 62135596800) * 1_000_000)
+
+        header = bytearray(64)
+        header[0:4] = b"USPD"
+        struct.pack_into(">I", header, 4, 0x10000)
+        struct.pack_into(">Q", header, 8, 1056)
+        struct.pack_into(">Q", header, 32, 2)
+        paged = bytearray(header)
+        for p in range(2):
+            chunk = bytes(stream[p * 1024 : (p + 1) * 1024])
+            paged.extend(chunk)
+            paged.extend(hashlib.sha256(chunk).digest())
+
+        parsed = parse_uds_stats(bytes(paged))
+        self.assertEqual(parsed["np_comm_id"], "NPWR21085")
+        self.assertAlmostEqual(parsed["stats"][176]["value"], 32.67, places=2)
+        self.assertEqual(parsed["stats"][577]["value"], 59)
+        self.assertEqual(parsed["stats"][577]["updated_at"], 1795966102)
+
+        bad = bytearray(paged)
+        bad[80] ^= 0xFF
+        with self.assertRaises(ValueError):
+            parse_uds_stats(bytes(bad))
+
+    def test_parse_asav_header_and_zip(self) -> None:
+        import io
+        import zipfile
+        from backend.parsers.asav import parse_asav_header, parse_asav_zip
+
+        hdr = bytearray(0x180)
+        hdr[0:4] = b"ASAV"
+        struct.pack_into("<7IQ", hdr, 4, 1, 1, 3, 0x180, 0x170, 0x61186, 0x149D40, 1795965980)
+        title_bytes = "稳操“邓”券".encode("utf-16le")
+        hdr[0x28 : 0x28 + len(title_bytes)] = title_bytes
+        hdr[0x128 : 0x130] = b"SARC0002"
+        struct.pack_into("<fI", hdr, 0x158, 32.67, 2)
+        struct.pack_into("<IIQ", hdr, 0x160, 0xC63ABF8B, 0, 0x611B0)
+
+        parsed = parse_asav_header(bytes(hdr), "PPSA38500/sdimg_SAVEDATASARC0002/SARC0002")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["title"], "稳操“邓”券")
+        self.assertEqual(parsed["slot_name"], "SARC0002")
+        self.assertAlmostEqual(parsed["completion_pct"], 32.67, places=2)
+        self.assertFalse(parsed["is_autosave"])
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("PPSA38500/sdimg_SAVEDATASARC0002/SARC0002", bytes(hdr))
+            zf.writestr("../evil/SARC0000", bytes(hdr))
+        slots = parse_asav_zip(buf.getvalue())
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(slots[0]["slot_name"], "SARC0002")
 
 
 if __name__ == "__main__":

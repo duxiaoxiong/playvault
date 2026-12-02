@@ -38,9 +38,12 @@ def lookup_public_title_name(title_id: str) -> str:
 
 
 class ConsoleProvider(ABC):
-    """Interface implemented by standalone FTP and ps5upload-engine providers."""
+    """Interface for direct console connections."""
 
     provider_name: str = "base"
+
+    def list_appdb_files(self) -> list[dict]:
+        return self.list_dir("/system_data/priv/mms")
 
     @abstractmethod
     def capabilities(self) -> dict:

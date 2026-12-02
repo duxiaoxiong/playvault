@@ -10,6 +10,7 @@ import { applyTheme, getTheme, syncThemeFromServer } from "./theme.js";
 import { esc, formatRelativeTime, showToast } from "./utils.js";
 import { createGamesView } from "./views/games.js";
 import { createMediaView } from "./views/media.js";
+import { createProgressView } from "./views/progress.js";
 import { createTrophiesView } from "./views/trophies.js";
 
 const mainEl = document.getElementById("main-content");
@@ -60,6 +61,19 @@ document.getElementById("btn-storage").innerHTML = uiIcons.storage;
 document.querySelectorAll(".dock-icon").forEach((el) => {
   el.innerHTML = navIconSvg(el.dataset.icon);
 });
+
+// Keep exact sticky topbar height synced to CSS variable (zero gap/overlap across notch & desktop)
+const topbarEl = document.querySelector(".topbar");
+function syncTopbarHeight() {
+  if (!topbarEl) return;
+  const h = Math.round(topbarEl.getBoundingClientRect().height);
+  if (h > 0) document.documentElement.style.setProperty("--pv-topbar-h", `${h}px`);
+}
+syncTopbarHeight();
+if (topbarEl && typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(syncTopbarHeight).observe(topbarEl);
+}
+window.addEventListener("resize", syncTopbarHeight, { passive: true });
 
 let currentTab = "games";
 let currentRouteKey = "games";
@@ -115,6 +129,20 @@ function parseRoute(hashStr) {
         avail: params.get("avail") || "all",
         sort: params.get("sort") || "newest",
         q: params.get("q") || "",
+      },
+    };
+  }
+
+  if (head === "progress") {
+    const titleId = segs[1] ? decodeURIComponent(segs[1]) : "";
+    if (!titleId) return { tab: "games", opts: { library: false } };
+    return {
+      tab: "progress",
+      opts: {
+        titleId,
+        tab: params.get("tab") || undefined,
+        cat: params.get("cat") || "all",
+        status: params.get("status") || "all",
       },
     };
   }
@@ -188,6 +216,7 @@ const gamesView = createGamesView({
   setHeroBackdrop,
   navigateToTrophySet: (setId) => switchTab("trophies", { setId }),
   navigateToMedia: (titleId) => switchTab("media", { titleId }),
+  navigateToProgress: (titleId) => switchTab("progress", { titleId }),
   onOpenConnection: openConn,
   onRouteChange: (frag) => {
     if (currentTab === "games") commitRouteHash(frag, { replace: false });
@@ -198,9 +227,21 @@ const trophiesView = createTrophiesView({
   setHeroBackdrop,
   navigateToGame: (tid) => switchTab("games", { library: false, selectedTitleId: tid }),
   navigateToMedia: (tid) => switchTab("media", { titleId: tid }),
+  navigateToProgress: (tid) => switchTab("progress", { titleId: tid }),
   getStatusData: () => latestStatus,
   onRouteChange: (frag) => {
     if (currentTab === "trophies") commitRouteHash(frag, { replace: false });
+  },
+});
+
+const progressView = createProgressView({
+  setHeroBackdrop,
+  navigateToGames: (tid) => switchTab("games", { library: false, selectedTitleId: tid }),
+  navigateToTrophySet: (setId, extra = {}) => switchTab("trophies", { setId, ...extra }),
+  navigateToMedia: (tid) => switchTab("media", { titleId: tid }),
+  getStatusData: () => latestStatus,
+  onRouteChange: (frag) => {
+    if (currentTab === "progress") commitRouteHash(frag, { replace: false });
   },
 });
 
@@ -213,8 +254,9 @@ const mediaView = createMediaView({
 });
 
 function updateNavIndicators() {
+  const navTab = currentTab === "progress" ? "games" : currentTab;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === currentTab);
+    btn.classList.toggle("active", btn.dataset.tab === navTab);
   });
 }
 
@@ -234,6 +276,9 @@ async function switchTab(tab, opts = {}, { historyMode = "push", restoreScroll =
   closeAllPopovers();
   scrollByRoute.set(currentRouteKey, window.scrollY);
   currentTab = tab;
+  document.body.dataset.view = tab;
+  document.body.classList.toggle("is-progress-view", tab === "progress");
+  document.body.classList.toggle("is-editorial-view", tab === "progress" || tab === "trophies" || tab === "media");
   updateNavIndicators();
 
   let skelTimer = setTimeout(() => {
@@ -244,6 +289,10 @@ async function switchTab(tab, opts = {}, { historyMode = "push", restoreScroll =
     if (tab === "games") {
       await gamesView.mount(mainEl, latestStatus, opts);
       const frag = gamesView.getRouteFragment();
+      commitRouteHash(frag, { replace: historyMode === "replace" });
+    } else if (tab === "progress") {
+      await progressView.mount(mainEl, opts);
+      const frag = progressView.getRouteFragment();
       commitRouteHash(frag, { replace: historyMode === "replace" });
     } else if (tab === "trophies") {
       await trophiesView.mount(mainEl, opts);
@@ -330,7 +379,26 @@ function renderStatusPopover() {
       ? run.status
       : t(runStatusKey)
     : t("fmt.none");
-  const modeLabel = st.capabilities?.mode === "ps5upload" ? "PS5Upload" : "FTP";
+  const usesHelper = st.capabilities?.provider === "ava1";
+  const modeLabel = t(usesHelper ? "conn.mode_ava1" : "conn.mode_ftp");
+  const helper = st.helper;
+  const helperText = (() => {
+    if (!helper) return "";
+    if (helper.state === "reachable") return t("status.helper_reachable", { ver: helper.version || "?" });
+    if (helper.state === "not_paired") return t("status.helper_not_paired");
+    if (helper.state === "pairing_required") return t("status.helper_pairing_required");
+    if (helper.state === "identity_mismatch") return t("status.helper_identity_mismatch");
+    if (helper.state === "protocol_incompatible") return t("status.helper_protocol_incompatible");
+    if (helper.state === "probe_missing") return t("status.helper_probe_missing");
+    if (helper.state === "invalid_address") return t("status.helper_invalid_address");
+    return t("status.helper_unreachable");
+  })();
+  const helperColor =
+    helper?.state === "reachable"
+      ? "var(--ok)"
+      : helper?.state === "identity_mismatch" || helper?.state === "protocol_incompatible"
+        ? "var(--danger)"
+        : "var(--warn)";
 
   if (pill) pill.setAttribute("aria-expanded", "true");
   root.innerHTML = `
@@ -338,9 +406,9 @@ function renderStatusPopover() {
       <div class="header-popover-title">${esc(t("status.pop_title"))}</div>
       <div class="status-pop-rows">
         <div class="status-pop-row">
-          <span>${esc(t("status.pop_nas"))}</span>
+          <span>${esc(t("status.pop_service"))}</span>
           <strong style="color:${nasReachable ? "var(--ok)" : "var(--danger)"}">${esc(
-    nasReachable ? t("status.pop_nas_ok") : t("status.nas_unreachable")
+    nasReachable ? t("status.pop_service_ok") : t("status.service_unreachable")
   )}</strong>
         </div>
         <div class="status-pop-row">
@@ -353,6 +421,14 @@ function renderStatusPopover() {
               : t("status.offline")
           )}</strong>
         </div>
+        ${
+          helper && (!usesHelper || helper.state !== "reachable" || !st.online)
+            ? `<div class="status-pop-row">
+                <span>${esc(t("status.pop_helper"))}</span>
+                <strong style="color:${helperColor}">${esc(helperText)}</strong>
+              </div>`
+            : ""
+        }
         <div class="status-pop-row">
           <span>${esc(t("status.pop_provider"))}</span>
           <span>${esc(modeLabel)}</span>
@@ -522,6 +598,7 @@ function updateTopbarStatus(st) {
 async function refreshActiveView() {
   try {
     if (currentTab === "games") await gamesView.refresh(latestStatus);
+    else if (currentTab === "progress") await progressView.refresh();
     else if (currentTab === "trophies") await trophiesView.refresh();
     else await mediaView.refresh();
   } catch {
@@ -548,8 +625,8 @@ async function pollStatus() {
       pill.classList.add("nas-down");
       pill.classList.remove("online", "playing", "syncing");
       const txt = pill.querySelector(".status-text");
-      if (txt) txt.textContent = t("status.nas_unreachable");
-      pill.dataset.short = "NAS !";
+      if (txt) txt.textContent = t("status.service_unreachable");
+      pill.dataset.short = t("status.short_service_unreachable");
     }
     if (statusPopoverOpen) renderStatusPopover();
     scheduleNextPoll(8000);

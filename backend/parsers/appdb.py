@@ -71,9 +71,7 @@ def _pick_iconinfo_tables(cur: sqlite3.Cursor, uid: int | None) -> list[str]:
             f"tbl_iconinfo_{uid:010d}".lower(),
             f"tbl_iconinfo_{uid:08x}".lower(),
         }
-        matched = [t for t in tables if t.lower() in targets]
-        if matched:
-            return matched
+        return [t for t in tables if t.lower() in targets]
     return tables
 
 

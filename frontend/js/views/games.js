@@ -5,6 +5,7 @@ import { uiIcons, trophyGradeSvg } from "../icons.js";
 import { t } from "../i18n.js";
 import { hasActiveOverlay } from "../overlay.js";
 import { esc, formatDuration, formatPlaytime, formatRelativeTime, showToast } from "../utils.js";
+import { openFilterSheet } from "../components/filter_sheet.js";
 import { openLightbox } from "../components/lightbox.js";
 
 function heroArtFor(g) {
@@ -23,19 +24,20 @@ function buildHeroStageHtml(g) {
   return `
     <div class="hero-stage">
       <div class="hero-left">
-        <div class="hero-tags">
-          <span class="pill ps5">${esc((g.platform || "PS5").toUpperCase())}</span>
+        <div class="hero-meta-eyebrow">
+          <span class="hero-meta-plat">${esc((g.platform || "PS5").toUpperCase())}</span>
+          <span class="pv-sep" aria-hidden="true">·</span>
+          <span class="hero-meta-state ${g.is_installed ? "installed" : "archived"}">${esc(
+            g.is_installed ? t("games.installed_tag") : t("games.archived_tag")
+          )}</span>
           ${
             g.is_duplicate_name
-              ? `<span class="pill tid-pill">${esc(g.title_id)}</span>`
+              ? `<span class="pv-sep" aria-hidden="true">·</span><span class="hero-meta-tid">${esc(g.title_id)}</span>`
               : ""
           }
-          <span class="pill ${g.is_installed ? "installed" : "archived"}">
-            ${esc(g.is_installed ? t("games.installed_tag") : t("games.archived_tag"))}
-          </span>
           <button
             type="button"
-            class="pill pill-btn ${g.pinned ? "active" : ""}"
+            class="hero-pin-btn ${g.pinned ? "active" : ""}"
             id="btn-hero-pin"
             aria-pressed="${g.pinned ? "true" : "false"}"
             title="${esc(g.pinned ? t("games.unpin_title") : t("games.pin_title"))}"
@@ -71,8 +73,19 @@ function buildHeroStageHtml(g) {
 
         <div class="hero-actions">
           ${
+            g.progress?.has_progress
+              ? `<button type="button" class="btn-primary-ps ${g.progress_profile === "gta6" ? "btn-progress-gta6" : ""}" id="btn-hero-progress">
+                   ${uiIcons.compass} ${esc(
+                     g.progress.story_pct !== null && g.progress.story_pct !== undefined
+                       ? t("games.view_progress_pct", { pct: g.progress.story_pct })
+                       : t("games.view_progress")
+                   )}
+                 </button>`
+              : ""
+          }
+          ${
             g.trophy_set_id
-              ? `<button type="button" class="btn-primary-ps" id="btn-hero-trophies">
+              ? `<button type="button" class="${g.progress?.has_progress ? "btn-glass" : "btn-primary-ps"}" id="btn-hero-trophies">
                    ${trophyGradeSvg("platinum", 16)} ${esc(t("games.view_trophies", { pct }))}
                  </button>`
               : `<button type="button" class="btn-glass" disabled style="opacity:0.48">
@@ -162,6 +175,7 @@ export function createGamesView({
   setHeroBackdrop,
   navigateToTrophySet,
   navigateToMedia,
+  navigateToProgress,
   onOpenConnection,
   onRouteChange,
 }) {
@@ -171,6 +185,7 @@ export function createGamesView({
   let libQuery = "";
   let libFilter = "all";
   let libSort = "recent";
+  let libSearchOpen = false;
   let latestStatus = null;
   let containerEl = null;
   let mountToken = 0;
@@ -214,6 +229,9 @@ export function createGamesView({
       }
     });
 
+    heroMount.querySelector("#btn-hero-progress")?.addEventListener("click", () => {
+      navigateToProgress?.(g.title_id);
+    });
     heroMount.querySelector("#btn-hero-trophies")?.addEventListener("click", () => {
       if (g.trophy_set_id) navigateToTrophySet(g.trophy_set_id);
     });
@@ -340,11 +358,6 @@ export function createGamesView({
                   ? `<img class="library-cover" src="${esc(heroArtFor(g))}" alt="${esc(g.name)}" loading="lazy" />`
                   : `<div class="tile-fallback">${esc(g.name)}</div>`
               }
-              ${
-                g.icon_url
-                  ? `<img class="library-card-icon" src="${esc(g.icon_url)}" alt="" loading="lazy" />`
-                  : ""
-              }
               <button
                 type="button"
                 class="lib-pin-btn ${g.pinned ? "active" : ""}"
@@ -354,19 +367,16 @@ export function createGamesView({
               >
                 ${uiIcons.pin(Boolean(g.pinned))}
               </button>
-              <span class="pill ${g.is_installed ? "installed" : "archived"}" style="position:absolute;top:10px;right:10px">
-                ${esc(g.is_installed ? t("games.installed") : t("games.archived"))}
-              </span>
             </div>
             <div class="library-card-body">
               <div class="library-card-title" title="${esc(g.name)}">${esc(g.name)}</div>
-              <div class="library-card-meta">
-                <span>${esc(formatPlaytime(g.playtime_seconds))}</span>
-                <span>${
-                  g.is_duplicate_name
-                    ? esc(g.title_id)
-                    : esc(formatRelativeTime(g.last_played_at))
+              <div class="library-card-meta tabular-num">
+                <span>${esc(formatPlaytime(g.playtime_seconds))}${
+                  g.is_duplicate_name ? ` · ${esc(g.title_id)}` : ""
                 }</span>
+                <span class="${g.is_installed ? "lib-state-ok" : ""}">${esc(
+                  g.is_installed ? t("games.installed") : t("games.archived")
+                )}</span>
               </div>
               ${
                 pct !== null
@@ -421,89 +431,150 @@ export function createGamesView({
   }
 
   function renderLibrary() {
-    const selected = games.find((g) => g.title_id === selectedId) || games[0];
-    setHeroBackdrop(heroArtFor(selected), true);
+    document.body.classList.add("is-editorial-view");
+    setHeroBackdrop("", false);
+
+    function renderLibActionBar() {
+      const mount = containerEl?.querySelector("#lib-action-mount");
+      if (!mount) return;
+      if (libSearchOpen) {
+        mount.innerHTML = `
+          <div class="pv-action-bar is-searching">
+            <div class="pv-search-inline-full">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="lib-search-input" class="pv-search-field"
+                     value="${esc(libQuery)}" placeholder="${esc(t("games.search_placeholder"))}" enterkeyhint="search" />
+              <button type="button" class="pv-icon-action" id="btn-lib-close-search" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+            </div>
+          </div>`;
+        const inp = mount.querySelector("#lib-search-input");
+        inp?.addEventListener("input", (e) => {
+          libQuery = e.target.value;
+          renderLibraryCards();
+        });
+        mount.querySelector("#btn-lib-close-search")?.addEventListener("click", () => {
+          libSearchOpen = false;
+          libQuery = "";
+          renderLibActionBar();
+          renderLibraryCards();
+        });
+        inp?.focus();
+        return;
+      }
+
+      const filterParts = [];
+      if (libFilter !== "all") filterParts.push(t(`games.filter_${libFilter}`));
+      if (libSort !== "recent") filterParts.push(t(`games.sort_${libSort}`));
+      const hasFilter = filterParts.length > 0;
+
+      mount.innerHTML = `
+        <div class="pv-action-bar">
+          <div class="pv-action-left">
+            <span class="pv-bar-count tabular-num" id="lib-sub-count"></span>
+            ${
+              hasFilter
+                ? `<button type="button" class="pv-active-tag" id="btn-lib-clear-filter">
+                     <span>${esc(filterParts.join(" · "))}</span>
+                     <span class="pv-active-tag-x" aria-hidden="true">×</span>
+                   </button>`
+                : ""
+            }
+          </div>
+          <div class="pv-action-right">
+            <div class="pv-search-desktop">
+              <span class="pv-search-ico">${uiIcons.search}</span>
+              <input type="search" id="lib-search-input" class="pv-search-field"
+                     value="${esc(libQuery)}" placeholder="${esc(t("games.search_placeholder"))}" enterkeyhint="search" />
+            </div>
+            <button type="button" class="pv-icon-action pv-mobile-only ${libQuery ? "has-dot" : ""}" id="btn-lib-open-search" aria-label="${esc(t("games.search_placeholder"))}">
+              ${uiIcons.search}
+            </button>
+            <button type="button" class="pv-filter-btn ${hasFilter ? "has-active" : ""}" id="btn-lib-open-filter">
+              ${uiIcons.filter}
+              <span>${esc(t("progress.filter_btn"))}</span>
+              ${hasFilter ? `<span class="pv-active-dot" aria-hidden="true"></span>` : ""}
+            </button>
+          </div>
+        </div>`;
+
+      mount.querySelector("#lib-search-input")?.addEventListener("input", (e) => {
+        libQuery = e.target.value;
+        renderLibraryCards();
+      });
+      mount.querySelector("#btn-lib-open-search")?.addEventListener("click", () => {
+        libSearchOpen = true;
+        renderLibActionBar();
+      });
+      mount.querySelector("#btn-lib-clear-filter")?.addEventListener("click", () => {
+        libFilter = "all";
+        libSort = "recent";
+        renderLibActionBar();
+        renderLibraryCards();
+      });
+      mount.querySelector("#btn-lib-open-filter")?.addEventListener("click", () => {
+        openFilterSheet({
+          title: t("progress.filter_title"),
+          groups: [
+            {
+              key: "libFilter",
+              label: t("progress.filter_status"),
+              options: ["all", "installed", "archived", "has_trophy", "has_media"].map((f) => ({
+                id: f,
+                label: t(`games.filter_${f}`),
+              })),
+            },
+            {
+              key: "libSort",
+              label: t("games.sort_recent"),
+              options: ["recent", "playtime", "trophy", "name"].map((s) => ({
+                id: s,
+                label: t(`games.sort_${s}`),
+              })),
+            },
+          ],
+          initial: { libFilter, libSort },
+          defaults: { libFilter: "all", libSort: "recent" },
+          onApply: (vals) => {
+            libFilter = vals.libFilter || "all";
+            libSort = vals.libSort || "recent";
+            renderLibActionBar();
+            renderLibraryCards();
+          },
+        });
+      });
+    }
 
     containerEl.innerHTML = `
-      <div>
-        <div class="library-header">
-          <div>
-            <h2 class="section-title">${esc(t("games.all_library"))}</h2>
-            <p class="section-sub" id="lib-sub-count">${esc(
-              t("games.lib_sub", { count: games.length, shown: games.length })
-            )}</p>
+      <div class="ed-page">
+        <div class="ed-sticky-head">
+          <div class="pv-nav-bar">
+            <button type="button" class="pv-back-link" id="btn-back-stage" aria-label="${esc(t("games.back_stage"))}">
+              ${uiIcons.back}
+              <span class="pv-back-text">${esc(t("games.back_stage"))}</span>
+            </button>
+            <div class="pv-nav-center">
+              <span class="pv-nav-game-title">${esc(t("games.all_library"))}</span>
+            </div>
           </div>
-          <button type="button" class="btn-glass" id="btn-back-stage">
-            ${uiIcons.back} ${esc(t("games.back_stage"))}
-          </button>
-        </div>
 
-        <div class="view-toolbar">
-          <div class="search-field">
-            <span class="search-field-icon">${uiIcons.search}</span>
-            <input
-              type="search"
-              class="glass-input search-input"
-              id="lib-search-input"
-              value="${esc(libQuery)}"
-              placeholder="${esc(t("games.search_placeholder"))}"
-            />
-          </div>
-          <div class="filter-pills">
-            ${["all", "installed", "archived", "has_trophy", "has_media"]
-              .map(
-                (f) =>
-                  `<button type="button" class="filter-pill ${libFilter === f ? "active" : ""}" data-lib-filter="${f}">${esc(
-                    t(`games.filter_${f}`)
-                  )}</button>`
-              )
-              .join("")}
-          </div>
-          <select class="glass-select toolbar-select" id="lib-sort-select" aria-label="Sort">
-            ${["recent", "playtime", "trophy", "name"]
-              .map(
-                (s) =>
-                  `<option value="${s}" ${libSort === s ? "selected" : ""}>${esc(
-                    t(`games.sort_${s}`)
-                  )}</option>`
-              )
-              .join("")}
-          </select>
+          <div id="lib-action-mount"></div>
         </div>
-
         <div id="library-grid-mount"></div>
       </div>`;
 
     containerEl.querySelector("#btn-back-stage")?.addEventListener("click", () => {
       showLibrary = false;
+      libSearchOpen = false;
       render();
       onRouteChange?.(getRouteFragment());
     });
 
-    containerEl.querySelector("#lib-search-input")?.addEventListener("input", (e) => {
-      libQuery = e.target.value;
-      renderLibraryCards();
-    });
-
-    containerEl.querySelectorAll("[data-lib-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        libFilter = btn.dataset.libFilter;
-        containerEl.querySelectorAll("[data-lib-filter]").forEach((b) => {
-          b.classList.toggle("active", b.dataset.libFilter === libFilter);
-        });
-        renderLibraryCards();
-      });
-    });
-
-    containerEl.querySelector("#lib-sort-select")?.addEventListener("change", (e) => {
-      libSort = e.target.value;
-      renderLibraryCards();
-    });
-
+    renderLibActionBar();
     renderLibraryCards();
   }
 
   function renderHome() {
+    document.body.classList.remove("is-editorial-view");
     const idx = Math.max(0, games.findIndex((x) => x.title_id === selectedId));
     const g = games[idx] || games[0];
     selectedId = g.title_id;

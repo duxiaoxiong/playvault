@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Iterable
 
@@ -153,6 +154,7 @@ def _serialize_game(
     media_stats: dict | None,
     recent_media: list[dict],
     is_dup_name: bool = False,
+    progress_meta: dict | None = None,
 ) -> dict:
     icon_rel = row["icon_path"] or (trophy_row["icon_path"] if trophy_row else "")
     ug = user_game or {}
@@ -160,9 +162,11 @@ def _serialize_game(
     last_played = int(ug["last_played_at"] if user_game is not None else (row.get("last_played_at") or 0))
     launches = int(ug["helper_launches"] if user_game is not None else (row.get("helper_launches") or 0))
     pinned = bool(ug["pinned"] if user_game is not None else row.get("pinned"))
+    tid = row["title_id"]
+    is_gta6 = tid == "PPSA38500" or (trophy_row and trophy_row.get("np_comm_id") == "NPWR21085_00")
     return {
-        "title_id": row["title_id"],
-        "name": row["name"] or row["title_id"],
+        "title_id": tid,
+        "name": row["name"] or tid,
         "platform": row["platform"],
         "is_installed": bool(row["is_installed"]),
         "is_duplicate_name": is_dup_name,
@@ -174,6 +178,8 @@ def _serialize_game(
         "icon_url": asset_url(icon_rel),
         "hero_url": asset_url(row["hero_path"]),
         "trophy_set_id": row["trophy_set_id"] or (trophy_row["np_comm_id"] if trophy_row else ""),
+        "progress_profile": "gta6" if is_gta6 else "generic",
+        "progress": progress_meta,
         "trophies": (
             {
                 "np_comm_id": trophy_row["np_comm_id"],
@@ -195,6 +201,35 @@ def _serialize_game(
     }
 
 
+def _extract_progress_summary(prog_row: dict | None, save_rows: list[dict], has_progressive_trophies: bool, is_gta6: bool) -> dict | None:
+    if not prog_row and not save_rows and not has_progressive_trophies and not is_gta6:
+        return None
+    story_pct: float | None = None
+    if prog_row:
+        try:
+            ms = json.loads(prog_row.get("main_stats_json") or "{}")
+            if isinstance(ms.get("EventMainStat1"), dict) and ms["EventMainStat1"].get("value") is not None:
+                story_pct = round(float(ms["EventMainStat1"]["value"]), 2)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        if story_pct is None and is_gta6:
+            try:
+                us = json.loads(prog_row.get("uds_stats_json") or "{}")
+                if isinstance(us.get("176"), dict) and us["176"].get("value") is not None:
+                    story_pct = round(float(us["176"]["value"]), 2)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+    story_saves = [s for s in save_rows if int(s.get("kind") or 0) == 1]
+    if story_pct is None and story_saves:
+        story_pct = round(max(float(s.get("completion_pct") or 0) for s in story_saves), 2)
+    return {
+        "has_progress": True,
+        "story_pct": story_pct,
+        "save_count": len(story_saves),
+        "uds_updated_at": int((prog_row or {}).get("updated_at") or 0),
+    }
+
+
 def query_games(uid: int) -> dict:
     with db_session() as conn:
         games = [dict(r) for r in conn.execute("SELECT * FROM games WHERE is_game = 1").fetchall()]
@@ -206,6 +241,17 @@ def query_games(uid: int) -> dict:
         user_sets = {
             r["np_comm_id"]: dict(r)
             for r in conn.execute("SELECT * FROM user_trophy_sets WHERE uid = ?", (uid,)).fetchall()
+        }
+        prog_map = {
+            r["title_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM user_game_progress WHERE uid = ?", (uid,)).fetchall()
+        }
+        save_map: dict[str, list[dict]] = {}
+        for r in conn.execute("SELECT * FROM user_game_saves WHERE uid = ?", (uid,)).fetchall():
+            save_map.setdefault(r["title_id"], []).append(dict(r))
+        prog_trophy_sets = {
+            r["np_comm_id"]
+            for r in conn.execute("SELECT DISTINCT np_comm_id FROM trophies WHERE target_value != ''").fetchall()
         }
         has_user_scope = bool(user_sets)
         effective_sets = {
@@ -249,7 +295,25 @@ def query_games(uid: int) -> dict:
         tid = g["title_id"]
         tset = _match_trophy_set_for_game(g, effective_sets, tsets_by_tid, tsets_by_unique_name, dup_names)
         is_dup = str(g["name"] or "").strip().lower() in dup_names
-        items.append(_serialize_game(g, ug_map.get(tid), tset, stats_by_tid.get(tid), media_by_tid.get(tid, []), is_dup))
+        np_id = tset["np_comm_id"] if tset else ""
+        is_gta6 = tid == "PPSA38500" or np_id == "NPWR21085_00"
+        pmeta = _extract_progress_summary(
+            prog_map.get(tid),
+            save_map.get(tid, []),
+            bool(np_id and np_id in prog_trophy_sets),
+            is_gta6,
+        )
+        items.append(
+            _serialize_game(
+                g,
+                ug_map.get(tid),
+                tset,
+                stats_by_tid.get(tid),
+                media_by_tid.get(tid, []),
+                is_dup,
+                progress_meta=pmeta,
+            )
+        )
 
     items.sort(
         key=lambda x: (
@@ -552,10 +616,12 @@ def query_trophy_set_detail(
             dict(r)
             for r in conn.execute(
                 """
-                SELECT t.np_comm_id, t.trophy_id, t.group_id, t.grade, t.hidden, t.name, t.detail, t.target_value, t.icon_path,
+                SELECT t.np_comm_id, t.trophy_id, t.group_id, t.grade, t.hidden, t.name, t.detail, t.target_value, t.uds_stat_id, t.icon_path,
                        COALESCE(ut.earned, 0) AS earned,
                        COALESCE(ut.earned_at, 0) AS earned_at,
-                       COALESCE(ut.pinned, 0) AS pinned
+                       COALESCE(ut.pinned, 0) AS pinned,
+                       COALESCE(ut.progress_value, 0) AS progress_value,
+                       COALESCE(ut.progress_updated_at, 0) AS progress_updated_at
                 FROM trophies t
                 LEFT JOIN user_trophies ut
                   ON ut.np_comm_id = t.np_comm_id AND ut.trophy_id = t.trophy_id AND ut.uid = ?
@@ -642,6 +708,8 @@ def query_trophy_set_detail(
                 "name": t["name"],
                 "detail": t["detail"],
                 "target_value": t.get("target_value") or "",
+                "progress_value": int(t.get("progress_value") or 0),
+                "progress_updated_at": int(t.get("progress_updated_at") or 0),
                 "icon_url": asset_url(t["icon_path"]),
                 "earned": bool(t["earned"]),
                 "earned_at": int(t["earned_at"] or 0),
@@ -650,6 +718,383 @@ def query_trophy_set_detail(
             }
             for t in t_rows
         ],
+    }
+
+
+_GTA6_CATEGORIES = [
+    {
+        "id": "vehicles",
+        "accent": "pink",
+        "trophy_ids": [34, 54, 53, 18],
+    },
+    {
+        "id": "world",
+        "accent": "violet",
+        "trophy_ids": [41, 42, 39, 27, 19],
+    },
+    {
+        "id": "activities",
+        "accent": "coral",
+        "trophy_ids": [13, 31, 15, 14, 24, 17, 29, 30, 16],
+    },
+    {
+        "id": "economy",
+        "accent": "gold",
+        "trophy_ids": [52, 51, 47],
+    },
+]
+
+_GTA6_CURRENCY_TIDS = {51, 52}
+_GTA6_COMPENDIUM_TOTAL = 628
+_GTA6_CHALLENGES_TOTAL = 80
+_AUTOSAVE_PREFIX_RE = re.compile(r"^\s*[\(（]\s*(?:自动保存|自動保存|autosave|auto[\s-]*save)\s*[\)）]\s*", re.IGNORECASE)
+
+
+def _clean_save_title(title: str) -> str:
+    cleaned = _AUTOSAVE_PREFIX_RE.sub("", str(title or "")).strip()
+    return cleaned or str(title or "").strip()
+
+
+def _slugify_asset(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").strip().lower()).strip("-")
+
+
+def _index_game_assets(title_id: str) -> dict[str, dict[str, str]]:
+    """Index optional local image assets under DATA_DIR/game_assets/<title_id>/{characters,weapons,vehicles}."""
+    base = DATA_DIR / "game_assets" / title_id
+    out: dict[str, dict[str, str]] = {"characters": {}, "weapons": {}, "vehicles": {}}
+    if not base.is_dir():
+        return out
+    allowed = {".webp", ".jpg", ".jpeg", ".png", ".svg"}
+    # Prefer webp > png > jpg > svg
+    rank = {".webp": 0, ".png": 1, ".jpg": 2, ".jpeg": 3, ".svg": 4}
+    for bucket in out:
+        bdir = base / bucket
+        if not bdir.is_dir():
+            continue
+        files = sorted(
+            (p for p in bdir.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in allowed),
+            key=lambda p: (rank.get(p.suffix.lower(), 9), p.name),
+        )
+        for fp in files:
+            url = f"/api/game-assets/{title_id}/{bucket}/{fp.name}"
+            stem = fp.stem.lower()
+            out[bucket].setdefault(stem, url)
+            norm_stem = re.sub(r"-(192|256|320|512|1200)$", "", stem)
+            out[bucket].setdefault(norm_stem, url)
+            out[bucket].setdefault(_slugify_asset(norm_stem), url)
+    return out
+
+
+def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) -> dict | None:
+    if not isinstance(sd, dict):
+        return sd
+    chars_map = assets.get("characters") or {}
+    weps_map = assets.get("weapons") or {}
+    vehs_map = assets.get("vehicles") or {}
+    has_pack = bool(chars_map or weps_map or vehs_map)
+    sd["has_asset_pack"] = has_pack
+    if not has_pack:
+        return sd
+
+    chars = sd.get("characters")
+    if isinstance(chars, dict):
+        for key in ("jason", "lucia"):
+            c = chars.get(key)
+            if isinstance(c, dict):
+                c["avatar_url"] = chars_map.get(key) or chars_map.get(f"{key}-avatar") or ""
+
+    for w in sd.get("weapons") or []:
+        if not isinstance(w, dict):
+            continue
+        akey = str(w.get("asset_key") or str(w.get("id") or "").removeprefix("weaponspec_")).lower()
+        name_slug = _slugify_asset(w.get("name") or "")
+        w["image_url"] = (
+            weps_map.get(name_slug)
+            or weps_map.get(akey)
+            or weps_map.get(_slugify_asset(akey))
+            or weps_map.get(re.sub(r"_default$", "", akey))
+            or (weps_map.get("bat") if "bat" in akey else "")
+            or ""
+        )
+
+    for w in sd.get("weapon_variants") or []:
+        if isinstance(w, dict):
+            key = str(w.get("asset_key") or "").lower()
+            w["image_url"] = weps_map.get(key) or weps_map.get(_slugify_asset(key)) or weps_map.get(_slugify_asset(w.get("name"))) or ""
+
+    veh = sd.get("vehicles")
+    if isinstance(veh, dict):
+        for v in veh.get("items") or []:
+            if not isinstance(v, dict):
+                continue
+            model = str(v.get("model") or "").lower()
+            ckey = str(v.get("compendium_key") or "").lower()
+            v["image_url"] = vehs_map.get(model) or vehs_map.get(ckey) or vehs_map.get(_slugify_asset(v.get("name") or "")) or ""
+    return sd
+
+
+def query_game_progress(title_id: str, uid: int) -> dict | None:
+    """Build structured read-only game progress view (GTA VI curated + universal PS5 UDS)."""
+    game = query_single_game(title_id, uid)
+    if not game:
+        return None
+
+    np_id = game.get("trophy_set_id") or ""
+    with db_session() as conn:
+        prog_row = conn.execute(
+            "SELECT * FROM user_game_progress WHERE uid = ? AND title_id = ?",
+            (uid, title_id),
+        ).fetchone()
+        prog = dict(prog_row) if prog_row else None
+        if not np_id and prog and prog.get("np_comm_id"):
+            np_id = str(prog["np_comm_id"])
+
+        save_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM user_game_saves WHERE uid = ? AND title_id = ? ORDER BY kind ASC, saved_at DESC, is_autosave DESC, slot_index DESC",
+                (uid, title_id),
+            ).fetchall()
+        ]
+
+        t_rows: list[dict] = []
+        if np_id:
+            t_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT t.np_comm_id, t.trophy_id, t.group_id, t.grade, t.hidden, t.name, t.detail,
+                           t.target_value, t.uds_stat_id, t.icon_path,
+                           COALESCE(ut.earned, 0) AS earned,
+                           COALESCE(ut.earned_at, 0) AS earned_at,
+                           COALESCE(ut.pinned, 0) AS pinned,
+                           COALESCE(ut.progress_value, 0) AS progress_value,
+                           COALESCE(ut.progress_updated_at, 0) AS progress_updated_at
+                    FROM trophies t
+                    LEFT JOIN user_trophies ut
+                      ON ut.np_comm_id = t.np_comm_id AND ut.trophy_id = t.trophy_id AND ut.uid = ?
+                    WHERE t.np_comm_id = ?
+                    ORDER BY t.trophy_id ASC
+                    """,
+                    (uid, np_id),
+                ).fetchall()
+            ]
+
+    is_gta6 = title_id == "PPSA38500" or np_id == "NPWR21085_00"
+    main_stats_raw: dict = {}
+    uds_stats_raw: dict = {}
+    if prog:
+        try:
+            main_stats_raw = json.loads(prog.get("main_stats_json") or "{}")
+        except json.JSONDecodeError:
+            main_stats_raw = {}
+        try:
+            uds_stats_raw = json.loads(prog.get("uds_stats_json") or "{}")
+        except json.JSONDecodeError:
+            uds_stats_raw = {}
+
+    def _main_stat(name: str, fallback_uds_id: str = "") -> tuple[float | None, int]:
+        ent = main_stats_raw.get(name)
+        if isinstance(ent, dict) and ent.get("value") is not None:
+            return float(ent["value"]), int(ent.get("updated_at") or 0)
+        if fallback_uds_id and isinstance(uds_stats_raw.get(fallback_uds_id), dict):
+            u = uds_stats_raw[fallback_uds_id]
+            if u.get("value") is not None:
+                return float(u["value"]), int(u.get("updated_at") or 0)
+        return None, 0
+
+    # Category lookup for GTA VI
+    cat_by_tid: dict[int, str] = {}
+    if is_gta6:
+        for c in _GTA6_CATEGORIES:
+            for tid in c["trophy_ids"]:
+                cat_by_tid[tid] = c["id"]
+
+    # Build trackers list
+    trackers: list[dict] = []
+    all_trophies: list[dict] = []
+    for t in t_rows:
+        tid = int(t["trophy_id"])
+        target_str = str(t.get("target_value") or "").strip()
+        target_num = int(target_str) if target_str.isdigit() else 0
+        sid = str(t.get("uds_stat_id") or "").strip()
+        cur = int(t.get("progress_value") or 0)
+        pts = int(t.get("progress_updated_at") or 0)
+
+        # Fallback live resolve from uds_stats_raw if user_trophies hasn't been backfilled yet
+        if cur == 0 and sid and isinstance(uds_stats_raw.get(sid), dict):
+            sv = uds_stats_raw[sid].get("value")
+            if isinstance(sv, (int, float)):
+                cur = int(sv)
+                pts = int(uds_stats_raw[sid].get("updated_at") or 0)
+
+        earned = bool(t["earned"])
+        if earned and target_num > 0 and cur < target_num:
+            cur = target_num
+
+        item_dict = {
+            "trophy_id": tid,
+            "name": t["name"] or f"Trophy #{tid}",
+            "detail": t["detail"] or "",
+            "grade": t["grade"],
+            "hidden": bool(t["hidden"]),
+            "icon_url": asset_url(t["icon_path"]),
+            "earned": earned,
+            "earned_at": int(t["earned_at"] or 0),
+            "pinned": bool(t.get("pinned")),
+            "uds_stat_id": sid,
+            "target": target_num,
+            "current": cur,
+            "updated_at": pts,
+            "unit": "$" if (is_gta6 and tid in _GTA6_CURRENCY_TIDS) else "",
+            "category": cat_by_tid.get(tid, "other") if is_gta6 else "progress",
+        }
+        all_trophies.append(item_dict)
+
+        include_tracker = target_num > 0 or (is_gta6 and tid in cat_by_tid)
+        if include_tracker:
+            eff_target = target_num if target_num > 0 else 1
+            eff_cur = min(cur, eff_target) if target_num > 0 else (1 if earned else 0)
+            pct = round((eff_cur / eff_target) * 100.0, 1) if eff_target > 0 else (100.0 if earned else 0.0)
+            trackers.append(
+                {
+                    **item_dict,
+                    "target": eff_target,
+                    "current": cur if target_num > 0 else (1 if earned else 0),
+                    "pct": min(100.0, pct),
+                    "status": "done" if (earned or (target_num > 0 and cur >= target_num)) else ("active" if cur > 0 else "locked"),
+                    "is_milestone": target_num == 0,
+                }
+            )
+
+    # Overview metrics
+    story_pct, story_ts = _main_stat("EventMainStat1", "176" if is_gta6 else "")
+    game_assets = _index_game_assets(title_id) if is_gta6 else {"characters": {}, "weapons": {}, "vehicles": {}}
+
+    def _parse_decoded(raw_json: str | None) -> dict | None:
+        if not raw_json:
+            return None
+        try:
+            obj = json.loads(raw_json)
+            return _attach_save_asset_urls(obj, game_assets) if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    story_saves = [
+        {
+            "id": f"{s['slot_name']}_{int(s['saved_at'] or 0)}",
+            "slot_name": s["slot_name"],
+            "slot_index": int(s["slot_index"] or 0),
+            "kind": int(s["kind"] or 1),
+            "title": _clean_save_title(s["title"] or ""),
+            "completion_pct": round(float(s["completion_pct"] or 0), 2),
+            "saved_at": int(s["saved_at"] or 0),
+            "is_autosave": bool(s["is_autosave"]),
+            "save_detail": _parse_decoded(s.get("decoded_json")),
+        }
+        for s in save_rows
+        if int(s.get("kind") or 0) == 1
+    ]
+    story_saves.sort(key=lambda x: (-x["saved_at"], -int(x["is_autosave"]), -x["slot_index"]))
+    latest_save = story_saves[0] if story_saves else None
+    if story_pct is None and latest_save:
+        story_pct = latest_save["completion_pct"]
+
+    compendium = None
+    challenges = None
+    if is_gta6:
+        c_pct, c_ts = _main_stat("EventMainStat2", "177")
+        if c_pct is not None:
+            compendium = {
+                "discovered": int(round((c_pct / 100.0) * _GTA6_COMPENDIUM_TOTAL)),
+                "total": _GTA6_COMPENDIUM_TOTAL,
+                "pct": round(c_pct, 2),
+                "updated_at": c_ts,
+            }
+        ch_pct, ch_ts = _main_stat("EventMainStat4", "179")
+        if ch_pct is not None:
+            challenges = {
+                "completed": int(round((ch_pct / 100.0) * _GTA6_CHALLENGES_TOTAL)),
+                "total": _GTA6_CHALLENGES_TOTAL,
+                "pct": round(ch_pct, 2),
+                "updated_at": ch_ts,
+            }
+
+    # Smart default ordering: in-progress (closest to done first) -> done (recent first) -> locked
+    _status_rank = {"active": 0, "done": 1, "locked": 2}
+    trackers.sort(
+        key=lambda x: (
+            _status_rank.get(x["status"], 3),
+            -x["pct"] if x["status"] == "active" else 0.0,
+            -int(x["earned_at"] or 0) if x["status"] == "done" else -int(x["updated_at"] or 0),
+            x["trophy_id"],
+        )
+    )
+
+    # Categories roll-up (no 1-item orphan pillars)
+    categories: list[dict] = []
+    if is_gta6:
+        for cfg in _GTA6_CATEGORIES:
+            cid = cfg["id"]
+            c_items = [x for x in trackers if x["category"] == cid]
+            if not c_items:
+                continue
+            done_c = sum(1 for x in c_items if x["status"] == "done")
+            active_c = sum(1 for x in c_items if x["status"] == "active")
+            categories.append(
+                {
+                    "id": cid,
+                    "accent": cfg["accent"],
+                    "tracker_count": len(c_items),
+                    "done_count": done_c,
+                    "active_count": active_c,
+                }
+            )
+    else:
+        if trackers:
+            done_c = sum(1 for x in trackers if x["status"] == "done")
+            active_c = sum(1 for x in trackers if x["status"] == "active")
+            categories.append(
+                {
+                    "id": "progress",
+                    "accent": "blue",
+                    "tracker_count": len(trackers),
+                    "done_count": done_c,
+                    "active_count": active_c,
+                }
+            )
+
+    next_up = [x for x in trackers if x["status"] == "active"][:4]
+
+    main_stats_list = [
+        {"name": k, "value": round(float(v.get("value") or 0), 2), "updated_at": int(v.get("updated_at") or 0)}
+        for k, v in sorted(main_stats_raw.items())
+        if isinstance(v, dict)
+    ]
+
+    return {
+        "uid": uid,
+        "profile": "gta6" if is_gta6 else "generic",
+        "game": game,
+        "overview": {
+            "story_pct": round(story_pct, 2) if story_pct is not None else None,
+            "story_updated_at": story_ts,
+            "compendium": compendium,
+            "challenges": challenges,
+            "trophies": game.get("trophies"),
+        },
+        "main_stats": main_stats_list,
+        "categories": categories,
+        "trackers": trackers,
+        "next_up": next_up,
+        "latest_save": latest_save,
+        "saves": story_saves,
+        "trophies": all_trophies,
+        "data_sources": {
+            "uds_synced_at": int((prog or {}).get("updated_at") or 0),
+            "saves_synced_at": max((int(s.get("updated_at") or 0) for s in save_rows), default=0),
+        },
     }
 
 

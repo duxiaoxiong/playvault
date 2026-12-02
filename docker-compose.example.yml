@@ -1,4 +1,4 @@
-# PlayVault 2.0 standalone deployment (works directly with PS5 ftpsrv / etaHEN FTP)
+# PlayVault deployment: start a compatible FTP server or AVA1 helper on the PS5 before syncing.
 services:
   playvault:
     image: ghcr.io/duxiaoxiong/playvault:latest
@@ -14,12 +14,14 @@ services:
       TZ: Asia/Shanghai
       PORT: "19120"
       # Optional: configure PS5 connection in Web UI on first launch, or pre-fill via env:
-      # PROVIDER: "ftp"               # ftp (default standalone) or ps5upload (optional enhanced)
       # CONSOLE: "192.168.1.50"       # Your PS5 LAN IP
       # FTP_PORT: "2121"              # ftpsrv (:2121) or etaHEN built-in FTP (:1337)
       # FTP_USER: "anonymous"
       # FTP_PASS: ""
-      # ENGINE: "http://ps5upload:19113"  # Only needed when PROVIDER=ps5upload
+      # FTP_SAVE_ROOT: "/data/playvault-saves" # Optional path on the PS5 to readable save exports
+      # SYNC_PROVIDER: "ava1"        # Optional: sync the library via a paired PS5 helper
+      # AVA1_PORT: "9120"            # Port of the running PS5Upload helper
+      # SAVE_EXPORT_ENGINE: "http://192.0.2.20:19113" # Existing engine, only for GTA VI save refresh in AVA1 mode
       # ADMIN_PIN: ""                 # Set a PIN to protect write/sync/delete actions (read-only view remains open)
       # STATUS_POLL_SEC: "60"
       # SYNC_INTERVAL_SEC: "1800"
