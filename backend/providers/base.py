@@ -47,7 +47,7 @@ class ConsoleProvider(ABC):
 
     @abstractmethod
     def capabilities(self) -> dict:
-        """Return supported feature flags: provider, launch, activity, delete."""
+        """Return supported feature flags: provider, activity, delete."""
 
     @abstractmethod
     def probe_online(self) -> bool:
@@ -110,10 +110,6 @@ class ConsoleProvider(ABC):
     def scan_videos(self) -> tuple[list[dict], bool]:
         """Return (videos, scan_complete)."""
         return self.list_videos(), True
-
-    @abstractmethod
-    def launch_app(self, title_id: str) -> dict:
-        """Launch an installed title on the console (if supported)."""
 
     @abstractmethod
     def delete_file(self, ps5_path: str) -> dict:

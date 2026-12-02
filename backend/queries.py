@@ -8,6 +8,7 @@ import time
 from typing import Iterable
 
 from .config import DATA_DIR, game_asset_dirs
+from .ps4_trophy_setup import resolve_key as resolve_ps4_trophy_key
 from .db import db_session
 from .parsers.trophy_level import compute_trophy_level, game_progress_pct
 
@@ -177,7 +178,8 @@ def _serialize_game(
         "content_version": row["content_version"] or "",
         "icon_url": asset_url(icon_rel),
         "hero_url": asset_url(row["hero_path"]),
-        "trophy_set_id": row["trophy_set_id"] or (trophy_row["np_comm_id"] if trophy_row else ""),
+        "trophy_set_id": trophy_row["np_comm_id"] if trophy_row else "",
+        "bound_np_comm_id": row["trophy_set_id"] or (trophy_row["np_comm_id"] if trophy_row else ""),
         "progress_profile": "gta6" if is_gta6 else "generic",
         "progress": progress_meta,
         "trophies": (
@@ -490,7 +492,7 @@ def query_trophies_overview(uid: int, recent_limit: int = 30) -> dict:
             (uid,),
         ).fetchall()
 
-        games_rows = conn.execute("SELECT title_id, name, icon_path, hero_path FROM games").fetchall()
+        games_rows = conn.execute("SELECT title_id, name, platform, trophy_set_id, icon_path, hero_path FROM games").fetchall()
         media_counts = {
             r["title_id"]: int(r["c"])
             for r in conn.execute(
@@ -561,6 +563,7 @@ def query_trophies_overview(uid: int, recent_limit: int = 30) -> dict:
             {
                 "np_comm_id": np_id,
                 "title_id": s["title_id"] or "",
+                "platform": "PS4" if str(s.get("source") or "").startswith("ps4") else "PS5",
                 "name": s["name"] or np_id,
                 "icon_url": asset_url(s["icon_path"]) or (asset_url(g["icon_path"]) if g else ""),
                 "hero_url": asset_url(g["hero_path"]) if g else "",
@@ -587,6 +590,14 @@ def query_trophies_overview(uid: int, recent_limit: int = 30) -> dict:
     level_info = compute_trophy_level(
         totals["bronze"], totals["silver"], totals["gold"], totals["platinum"]
     )
+    ps4_sets = [s for s in out_sets if s["platform"] == "PS4"]
+    ps4_games = sum(1 for g in games_map.values() if g.get("platform") == "PS4")
+    ps4_status = {
+        "sets": len(ps4_sets),
+        "games": ps4_games,
+        "key_configured": resolve_ps4_trophy_key()[0] is not None,
+    }
+
     return {
         "uid": uid,
         "level": level_info,
@@ -594,6 +605,7 @@ def query_trophies_overview(uid: int, recent_limit: int = 30) -> dict:
         "recent": recent_pool[: max(1, min(60, recent_limit))],
         "pinned_targets": pinned_pool,
         "sets": out_sets,
+        "ps4_status": ps4_status,
     }
 
 
@@ -676,6 +688,7 @@ def query_trophy_set_detail(
         "set": {
             "np_comm_id": s["np_comm_id"],
             "title_id": s["title_id"] or "",
+            "platform": "PS4" if str(s.get("source") or "").startswith("ps4") else "PS5",
             "name": s["name"] or s["np_comm_id"],
             "icon_url": asset_url(s["icon_path"]) or (asset_url(game["icon_path"]) if game else ""),
             "hero_url": asset_url(game["hero_path"]) if game else "",

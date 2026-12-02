@@ -48,6 +48,32 @@ PlayVault connects from the device running Docker. That device must be able to r
 
 **中文速查：** PlayVault 可装在电脑或 NAS。PS5 启动已有的 FTP 服务，或使用 PS5Upload 的主机助手。网页打开「存储与连接」，填 PS5 地址、选连接方式，再测试并保存。用 FTP 无需 PS5Upload；用主机助手同步资料无需在电脑上运行 PS5Upload。
 
+## PS4 trophies
+
+PS4 trophy sets sync like PS5 ones: names, descriptions, grades, hidden flags,
+DLC groups, icons, unlock state and unlock time all land in the same trophy
+page, with a `PS4` badge on the set.
+
+Trophy text works out of the box: the 16-byte PS4 release trophy key is a
+single Sony constant shared by every console, so PlayVault ships it and uses it
+to decrypt the `*.ESFM` metadata inside `/user/trophy/conf/<NPWR>/TROPHY.TRP`
+(readable over AVA1 and over FTP). It can be overridden in **PS4 trophies**
+(settings drawer or the trophy page) or with `PS4_TROPHY_KEY`; overrides are
+stored in your database and never echoed back by the API.
+
+The only per-console piece is unlock state: timestamps live in the sealed
+per-title `trophy.img` container, so PlayVault streams the read-only helper in
+`tools/ps4-trophy-dump` to the console payload loader (`elfldr`, TCP `9021`,
+port configurable). The payload unseals the container, copies the plaintext
+`TRPTITLE.DAT` to `/data/playvault_trophy/<NPWR>/` and exits; dumps are cached
+by the container's mtime/size, so a sync only touches the console when the
+trophy state changed. Without the loader, names and icons still sync and the
+trophy page explains what is missing — nothing is invented.
+
+Details, the capability matrix (AVA1 + loader, AVA1 without loader, FTP only)
+and troubleshooting live in
+[docs/ps4-trophies.zh-CN.md](docs/ps4-trophies.zh-CN.md).
+
 ## GTA VI saves
 
 After syncing your profile and game library, open **GTA VI → Progress → ⋯ → Import save file**. PlayVault accepts a readable GTA VI story save file (`SARC*` or `memory.dat`) or a ZIP containing these files, up to 16 MiB. Import works offline, keeps newer versions of the same slot, and updates the PlayVault library only. A copy of an unopened PS5 system save container is not an importable story file.

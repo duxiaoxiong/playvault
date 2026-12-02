@@ -49,6 +49,15 @@ from .parsers.trophy_level import compute_trophy_level
 from .providers import ProviderError, create_provider, get_connection_config
 from .providers.ava1_provider import Ava1Provider
 from .providers.factory import normalize_save_root
+from .parsers.esfm import EsfmKeyError
+from .ps4_trophy_setup import (
+    clear_key as clear_ps4_key,
+    describe,
+    resolve_key as resolve_ps4_trophy_key,
+    save_key,
+    save_loader_port,
+    verify_key as verify_ps4_key,
+)
 from .queries import (
     asset_url,
     cleanup_candidates,
@@ -624,9 +633,8 @@ def get_game_progress(title_id: str, uid: int | None = Query(None)) -> dict:
         res["capabilities"] = cli.capabilities()
     finally:
         cli.close()
-    res["capabilities"]["save_import"] = title_id == GTA6_TITLE_ID and any(
-        p["uid"] == effective_uid for p in prof_rows
-    )
+    has_profile = any(p["uid"] == effective_uid for p in prof_rows)
+    res["capabilities"]["save_import"] = title_id == GTA6_TITLE_ID and has_profile
     cfg = get_connection_config()
     res["capabilities"]["save_scan"] = res["capabilities"]["save_import"] and _save_scan_available(cfg)
     return res
@@ -675,7 +683,7 @@ def scan_saves_endpoint(title_id: str, request: Request, uid: int | None = Query
     settings = get_settings()
     with db_session() as conn:
         prof_rows = [dict(r) for r in conn.execute("SELECT uid FROM profile ORDER BY uid ASC").fetchall()]
-    if uid is not None and not any(p["uid"] == uid for p in prof_rows):
+    if not prof_rows or (uid is not None and not any(p["uid"] == uid for p in prof_rows)):
         raise HTTPException(404, "PS5 档案不存在")
     effective_uid = resolve_uid(uid, settings, prof_rows)
     try:
@@ -713,30 +721,6 @@ def pin_game(title_id: str, body: PinToggleReq, request: Request, uid: int | Non
     return {"title_id": title_id, "pinned": body.pinned}
 
 
-@app.post("/api/games/{title_id}/launch")
-def launch_game(title_id: str, request: Request) -> dict:
-    require_admin(request)
-    with db_session() as conn:
-        row = conn.execute("SELECT title_id, name, is_installed FROM games WHERE title_id = ?", (title_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "游戏不存在")
-    if not row["is_installed"]:
-        raise HTTPException(400, "该游戏未安装在主机上，无法启动")
-
-    cli = create_provider()
-    try:
-        if not cli.capabilities().get("launch"):
-            raise HTTPException(501, "当前主机连接不提供远程启动")
-        if not cli.probe_online():
-            raise HTTPException(503, "PS5 当前离线")
-        res = cli.launch_app(title_id)
-        return {"ok": True, "title_id": title_id, "result": res}
-    except ProviderError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    finally:
-        cli.close()
-
-
 @app.get("/api/trophies")
 def list_trophies(
     uid: int | None = Query(None),
@@ -747,6 +731,87 @@ def list_trophies(
         prof_rows = [dict(r) for r in conn.execute("SELECT uid FROM profile ORDER BY uid ASC").fetchall()]
     effective_uid = resolve_uid(uid, settings, prof_rows)
     return query_trophies_overview(effective_uid, recent_limit=recent_limit)
+
+
+class Ps4TrophyKeyReq(BaseModel):
+    key: str | None = None
+    loader_port: int | None = None
+    verify: bool = True
+
+
+def _ps4_trophy_setup_payload(verified: dict | None = None, verify_error: str = "") -> dict:
+    cfg = get_connection_config()
+    host = str(cfg.get("console_addr") or "")
+    data = describe(host=host)
+    data["provider"] = cfg.get("provider") or ""
+    data["configured"] = bool(cfg.get("configured"))
+    if verified is not None:
+        data["verified"] = verified
+    if verify_error:
+        data["verify_error"] = verify_error
+    return data
+
+
+@app.get("/api/trophies/ps4/setup")
+def ps4_trophy_setup() -> dict:
+    """Report PS4 trophy readiness: key presence/source and loader reachability."""
+    return _ps4_trophy_setup_payload()
+
+
+@app.put("/api/trophies/ps4/key")
+def set_ps4_trophy_key(body: Ps4TrophyKeyReq, request: Request) -> dict:
+    require_admin(request)
+    port = body.loader_port
+    if body.key is None and port is None:
+        raise HTTPException(400, "请提供密钥或载荷端口")
+    try:
+        if body.key is not None:
+            save_key(body.key, port)
+        elif port is not None:
+            save_loader_port(port)
+    except (EsfmKeyError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    verified = None
+    verify_error = ""
+    key, _source, _error = resolve_ps4_trophy_key()
+    if body.verify and key is not None:
+        cli = create_provider()
+        try:
+            if not cli.probe_online():
+                verify_error = "console offline"
+            else:
+                verified = verify_ps4_key(cli, key)
+        except Exception as exc:  # provider errors are surfaced as text, not 500s
+            verify_error = str(exc)
+        finally:
+            cli.close()
+    if verified is not None and verified.get("ok"):
+        threading.Thread(target=run_sync, kwargs={"trigger": "manual"}, daemon=True).start()
+    return _ps4_trophy_setup_payload(verified, verify_error)
+
+
+@app.delete("/api/trophies/ps4/key")
+def delete_ps4_trophy_key(request: Request) -> dict:
+    require_admin(request)
+    clear_ps4_key()
+    return _ps4_trophy_setup_payload({"ok": False, "reason": "cleared", "checked": 0, "titles": [], "trophy_count": 0})
+
+
+@app.post("/api/trophies/ps4/verify")
+def verify_ps4_trophy_key(request: Request) -> dict:
+    require_admin(request)
+    key, _source, error = resolve_ps4_trophy_key()
+    if key is None:
+        raise HTTPException(400, error or "尚未配置 PS4 奖杯密钥")
+    cli = create_provider()
+    try:
+        if not cli.probe_online():
+            raise HTTPException(409, "PS5 当前离线")
+        result = verify_ps4_key(cli, key)
+    finally:
+        cli.close()
+    return _ps4_trophy_setup_payload(result)
 
 
 @app.get("/api/trophies/{np_comm_id}")

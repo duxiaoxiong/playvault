@@ -13,8 +13,9 @@ RUN apt-get update && \
 
 WORKDIR /app
 
+ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r /app/requirements.txt
 
 COPY backend /app/backend
 COPY frontend /app/frontend

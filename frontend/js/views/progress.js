@@ -1902,7 +1902,6 @@ export function createProgressView({
   function bindTabSectionEvents(sd) {
     const curTab = effectiveTab();
     const g = progressData?.game || {};
-
     // Overview interactions
     containerEl?.querySelector("#btn-kpi-trophies")?.addEventListener("click", () => {
       closeMoreMenu();

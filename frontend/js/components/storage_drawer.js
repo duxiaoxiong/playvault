@@ -2,6 +2,7 @@
 
 import { api } from "../api.js";
 import { openConnectionModal } from "./connection_modal.js";
+import { openPs4TrophySetup } from "./ps4_trophy_setup.js";
 import { uiIcons } from "../icons.js";
 import { getUiLangPref, setUiLang, t } from "../i18n.js";
 import { pushOverlay, removeOverlay } from "../overlay.js";
@@ -142,6 +143,18 @@ export async function openStorageDrawer({ onChanged } = {}) {
           </div>
           <button type="button" class="btn-glass" id="drawer-open-conn" style="padding:7px 13px;font-size:12px">
             ${esc(t("drawer.conn_edit"))}
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-card">
+        <div class="settings-row">
+          <div style="min-width:0">
+            <strong style="font-size:14px">${esc(t("ps4setup.settings_entry"))}</strong>
+            <div class="settings-note" id="drawer-ps4-note">${esc(t("ps4setup.settings_note"))}</div>
+          </div>
+          <button type="button" class="btn-glass" id="drawer-open-ps4" style="padding:7px 13px;font-size:12px">
+            ${esc(t("ps4setup.open_btn"))}
           </button>
         </div>
       </div>
@@ -390,6 +403,32 @@ export async function openStorageDrawer({ onChanged } = {}) {
         onCancel: () => openStorageDrawer({ onChanged }),
       });
     });
+
+    panel.querySelector("#drawer-open-ps4")?.addEventListener("click", () => {
+      close();
+      void openPs4TrophySetup({
+        onDone: ({ changed }) => {
+          if (changed) onChanged?.();
+          openStorageDrawer({ onChanged });
+        },
+      });
+    });
+
+    // Status is optional chrome: fill it when the probe answers, ignore failures.
+    if (data.configured) {
+      const note = panel.querySelector("#drawer-ps4-note");
+      api
+        .getPs4TrophySetup()
+        .then((ps4) => {
+          if (closed || !note) return;
+          const keyText = ps4.key_configured ? t("ps4setup.key_configured") : t("ps4setup.key_missing");
+          const loaderText = ps4.loader?.reachable
+            ? t("ps4setup.loader_ok", { port: ps4.loader.port })
+            : t("ps4setup.loader_missing", { port: ps4.loader?.port || 9021 });
+          note.textContent = `${keyText} · ${loaderText}`;
+        })
+        .catch(() => {});
+    }
 
     panel.querySelector("#drawer-storage-advanced")?.addEventListener("toggle", (event) => {
       showStorageAdvanced = event.currentTarget.open;

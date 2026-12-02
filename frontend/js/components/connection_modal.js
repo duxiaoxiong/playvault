@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { uiIcons } from "../icons.js";
 import { t } from "../i18n.js";
 import { pushOverlay, removeOverlay } from "../overlay.js";
+import { openPs4TrophySetup } from "./ps4_trophy_setup.js";
 import { esc, showToast } from "../utils.js";
 
 let activeClose = null;
@@ -124,6 +125,13 @@ export async function openConnectionModal({ initial = null, onSaved, onCancel } 
                   </div>
                 </div>
               </details>
+            </section>
+            <section class="conn-section">
+              <div class="conn-pair-row">
+                <span>${esc(t("ps4setup.settings_entry"))}</span>
+                <button type="button" class="btn-glass btn-xs" id="conn-ps4-trophy">${esc(t("ps4setup.title"))}</button>
+              </div>
+              <p class="settings-note">${esc(t("ps4setup.settings_note"))}</p>
             </section>
             <section id="conn-ftp-fields" class="conn-section" hidden>
               ${field("conn-ftp-port", "conn.ftp_port", `type="number" inputmode="numeric" min="1" max="65535" value="${esc(cfg.ftp_port || 2121)}"`)}
@@ -326,6 +334,9 @@ export async function openConnectionModal({ initial = null, onSaved, onCancel } 
       confirmForget = false;
       feedback = { kind: "warn", text: t("conn.helper_forgot") };
     });
+  };
+  $("#conn-ps4-trophy").onclick = () => {
+    void openPs4TrophySetup({});
   };
   $("#conn-test").onclick = check;
   $("#conn-form").onsubmit = (e) => {

@@ -12,7 +12,6 @@ data/
 docker-compose.local.yaml
 .env
 game_assets/
-tools/ps5upload-snapshot/
 
 # AVA1 probe artifacts and private pairing state
 tools/ava1-probe/target/
@@ -20,3 +19,6 @@ playvault-identity
 playvault-identity.lock
 playvault-peers
 playvault-peers.lock
+
+# PS4 trophy payload build output (the shipped copy lives in backend/payloads)
+tools/ps4-trophy-dump/*.elf

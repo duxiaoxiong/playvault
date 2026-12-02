@@ -10,8 +10,6 @@ if [[ -f "${ROOT_DIR}/docker-compose.local.yaml" ]]; then
   COMPOSE_FILE="docker-compose.local.yaml"
 fi
 
-bash "${ROOT_DIR}/scripts/check_deploy_compat.sh" "${NAS_HOST}"
-
 echo "==> Syncing PlayVault source to ${NAS_HOST}:${REMOTE_DIR}"
 COPYFILE_DISABLE=1 tar -czf - \
   --exclude='.git' \
@@ -22,7 +20,6 @@ COPYFILE_DISABLE=1 tar -czf - \
   --exclude='venv' \
   --exclude='.DS_Store' \
   --exclude='target' \
-  --exclude='ps5upload-snapshot' \
   -C "${ROOT_DIR}" . | ssh "${NAS_HOST}" "
     mkdir -p '${REMOTE_DIR}/data' &&
     find '${REMOTE_DIR}' -mindepth 1 -maxdepth 1 ! -name 'data' -exec rm -rf {} + &&

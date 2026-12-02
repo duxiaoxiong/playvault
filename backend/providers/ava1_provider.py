@@ -26,6 +26,19 @@ _APP_PATH = re.compile(r"/user/appmeta(?:/external)?(?:/(?:PPSA|CUSA)[0-9]{5}(?:
 _UDS_PATH = re.compile(
     r"/user/home/[0-9a-fA-F]{8}/np_uds/nobackup/(?:events(?:/(?:PPSA|CUSA)[0-9]{5}_[0-9]{2}(?:/events\.dat)?)?|stats(?:/NPWR[0-9]{5}_[0-9]{2}(?:/stats\.dat)?)?)"
 )
+_NPBIND_SYS_PATH = re.compile(
+    r"/system_data/priv/appmeta(?:/external)?/(?:PPSA[0-9]{5}/trophy2|CUSA[0-9]{5})/npbind\.dat"
+)
+_NPBIND_USER_PATH = re.compile(r"/user/app/PPSA[0-9]{5}/sce_sys/trophy2/npbind\.dat")
+_PS4_TROPHY_CONF_PATH = re.compile(
+    r"/user/trophy/conf(?:/NPWR[0-9]{5}_[0-9]{2}(?:/(?:TROPHY\.TRP|TRPPARAM\.INI))?)?"
+)
+_PS4_TROPHY_DATA_PATH = re.compile(
+    r"/user/home/[0-9a-fA-F]{8}/trophy/data(?:/NPWR[0-9]{5}_[0-9]{2})?"
+)
+_PS4_TROPHY_DUMP_PATH = re.compile(
+    r"/data/playvault_trophy(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+)
 _MAX_VIDEO_BYTES = 16 * 1024**3
 _OPTIONAL_READ = {"path_error", "file_too_large"}
 _APPDB_DIR = "/system_data/priv/mms"
@@ -63,11 +76,12 @@ class Ava1Provider(FilesystemConsoleProvider):
     def capabilities(self) -> dict:
         return {
             "provider": self.provider_name,
-            "launch": False,
             "activity": True,
             "delete": True,
             "videos": True,
             "appdb": True,
+            "ps4_trophy_definitions": True,
+            "ps4_trophy_states": True,
         }
 
     def probe_online(self) -> bool:
@@ -99,6 +113,10 @@ class Ava1Provider(FilesystemConsoleProvider):
             or _APP_PATH.fullmatch(path)
             or _UDS_PATH.fullmatch(path)
             or _AVATAR_PATH.fullmatch(path)
+            or _NPBIND_USER_PATH.fullmatch(path)
+            or _PS4_TROPHY_CONF_PATH.fullmatch(path)
+            or _PS4_TROPHY_DATA_PATH.fullmatch(path)
+            or _PS4_TROPHY_DUMP_PATH.fullmatch(path)
         ):
             raise ProviderError("This path is outside the AVA1 preview's sync scope")
 
@@ -145,8 +163,11 @@ class Ava1Provider(FilesystemConsoleProvider):
     ) -> Path:
         if not unsafe_read:
             self._validate_path(src_path)
-        elif src_path.rpartition("/")[0] != _APPDB_DIR or src_path.rpartition("/")[2] not in _APPDB_FILES:
-            raise ProviderError("Only the official playtime database can be read through this scope")
+        elif not (
+            (src_path.rpartition("/")[0] == _APPDB_DIR and src_path.rpartition("/")[2] in _APPDB_FILES)
+            or _NPBIND_SYS_PATH.fullmatch(src_path)
+        ):
+            raise ProviderError("Only the official playtime database or npbind metadata can be read through this scope")
         video = src_path.startswith("/user/av_contents/video/")
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=dest_file.parent, prefix=".ava1-", delete=False) as f:
@@ -196,9 +217,6 @@ class Ava1Provider(FilesystemConsoleProvider):
             if png := _avatar_png(image):
                 return png
         return None
-
-    def launch_app(self, title_id: str) -> dict:
-        raise ProviderError("当前主机连接不提供远程启动")
 
     def delete_file(self, ps5_path: str, *, expected_size: int = 0) -> dict:
         try:

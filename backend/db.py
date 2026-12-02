@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS trophy_sets (
     groups_json TEXT NOT NULL DEFAULT '[]',
     ucp_lang TEXT NOT NULL DEFAULT '',
     ucp_parse_ver INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'trophy2',
     icon_path TEXT NOT NULL DEFAULT '',
     ucp_mtime INTEGER NOT NULL DEFAULT 0,
     ucp_size INTEGER NOT NULL DEFAULT 0,
@@ -321,6 +322,7 @@ def init_db() -> None:
         _ensure_column(conn, "trophy_sets", "groups_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "trophy_sets", "ucp_lang", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "trophy_sets", "ucp_parse_ver", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "trophy_sets", "source", "TEXT NOT NULL DEFAULT 'trophy2'")
         _ensure_column(conn, "trophies", "group_id", "TEXT NOT NULL DEFAULT '0000'")
         _ensure_column(conn, "trophies", "target_value", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "trophies", "uds_stat_id", "TEXT NOT NULL DEFAULT ''")

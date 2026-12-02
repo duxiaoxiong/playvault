@@ -268,8 +268,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pinned }),
     }),
-  launchGame: (titleId) =>
-    request(`/api/games/${encodeURIComponent(titleId)}/launch`, { method: "POST" }),
   getTrophies: (opts = {}) => request(withUid("/api/trophies", opts.uid), opts),
   getTrophySet: (npCommId, filter = "all", sort = "default", group = "all", opts = {}) =>
     request(
@@ -279,6 +277,17 @@ export const api = {
       ),
       opts
     ),
+  getPs4TrophySetup: (opts = {}) => request("/api/trophies/ps4/setup", opts),
+  savePs4TrophyKey: (payload, opts = {}) =>
+    request("/api/trophies/ps4/key", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+      timeoutMs: 120000,
+      ...opts,
+    }),
+  clearPs4TrophyKey: (opts = {}) => request("/api/trophies/ps4/key", { method: "DELETE", ...opts }),
+  verifyPs4TrophyKey: (opts = {}) =>
+    request("/api/trophies/ps4/verify", { method: "POST", timeoutMs: 120000, ...opts }),
   pinTrophy: (npCommId, trophyId, pinned) =>
     request(withUid(`/api/trophies/${encodeURIComponent(npCommId)}/${trophyId}/pin`), {
       method: "POST",

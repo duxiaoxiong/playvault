@@ -103,7 +103,15 @@ class FtpProvider(FilesystemConsoleProvider):
         self._consecutive_failures = 0
 
     def capabilities(self) -> dict:
-        return {"provider": "ftp", "launch": False, "activity": False, "delete": True}
+        return {
+            "provider": "ftp",
+            "activity": False,
+            "delete": True,
+            # TROPHY.TRP lives in a plain directory, so definitions work over FTP too;
+            # unlock states need the console payload loader (AVA1 only).
+            "ps4_trophy_definitions": True,
+            "ps4_trophy_states": False,
+        }
 
     def probe_online(self) -> bool:
         """Raw TCP handshake probe (zero FTP login churn when console is off)."""
@@ -276,10 +284,6 @@ class FtpProvider(FilesystemConsoleProvider):
         except Exception:
             part.unlink(missing_ok=True)
             raise
-
-    def launch_app(self, title_id: str) -> dict:
-        del title_id
-        raise ProviderError("当前主机连接不提供远程启动")
 
     def delete_file(self, ps5_path: str) -> dict:
         def _op(ftp: ftplib.FTP) -> dict:

@@ -6,6 +6,7 @@ import { t } from "../i18n.js";
 import { esc, formatDateTime, formatRelativeTime, showToast } from "../utils.js";
 import { openFilterSheet } from "../components/filter_sheet.js";
 import { openLightbox } from "../components/lightbox.js";
+import { openPs4TrophySetup, renderPs4SetupCard } from "../components/ps4_trophy_setup.js";
 
 const GRADES = ["platinum", "gold", "silver", "bronze"];
 
@@ -201,6 +202,11 @@ export function createTrophiesView({
               <div class="trophy-set-title-row">
                 <span class="trophy-set-name">${esc(s.name)}</span>
                 ${
+                  s.platform === "PS4"
+                    ? `<span class="mini-pill">${esc(t("trophies.platform_ps4"))}</span>`
+                    : ""
+                }
+                ${
                   dlcCount > 0
                     ? `<span class="mini-pill">${dlcCount} DLC</span>`
                     : ""
@@ -348,6 +354,7 @@ export function createTrophiesView({
                }
              </section>`
           : `<section class="ed-section">
+               <div id="trophies-ps4-hint"></div>
                <div id="trophies-sets-list"></div>
              </section>`;
 
@@ -577,6 +584,25 @@ export function createTrophiesView({
     if (overviewTab === "sets") {
       renderSetsActionBar();
       renderSetsRows();
+
+      const ps4Hint = containerEl.querySelector("#trophies-ps4-hint");
+      if (ps4Hint) {
+        const ps4 = overviewData.ps4_status || {};
+        const showCard = (ps4.games || 0) > 0 && !ps4.sets;
+        ps4Hint.innerHTML = showCard ? renderPs4SetupCard(ps4) : "";
+        if (showCard) {
+          ps4Hint.querySelector("#ps4setup-open")?.addEventListener("click", () => {
+            void openPs4TrophySetup({
+              onDone: ({ changed }) => {
+                if (changed) void loadOverview();
+              },
+            });
+          });
+          ps4Hint.querySelector("#ps4setup-refresh")?.addEventListener("click", () => {
+            void loadOverview();
+          });
+        }
+      }
     }
   }
 
@@ -1089,6 +1115,7 @@ export function createTrophiesView({
               <span class="pv-back-text">${esc(t("trophies.back_list"))}</span>
             </button>
             <div class="pv-nav-center tr-det-title-group">
+              ${s.platform === "PS4" ? `<span class="mini-pill">${esc(t("trophies.platform_ps4"))}</span>` : ""}
               <span class="pv-nav-game-title">${esc(s.name)}</span>
               <span class="tr-det-pct tabular-num">${s.progress_pct}% · ${s.earned_count}/${s.total_count}</span>
             </div>

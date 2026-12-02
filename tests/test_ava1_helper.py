@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 from backend import ava1_status as ava1_mod
 from backend import db as db_mod
+from backend import ps4_trophy_setup as setup_mod
 from backend import sync as sync_mod
 from backend.parsers.t2pd import parse_trophy_states
 from backend.providers.factory import get_connection_config
@@ -614,6 +615,511 @@ class TestAva1LibrarySync(unittest.TestCase):
                         kept = conn.execute("SELECT ps5_exists,local_path FROM media WHERE id=?", (shot["id"],)).fetchone()
                     self.assertEqual(kept["ps5_exists"], 0)
                     self.assertTrue((root / kept["local_path"]).is_file())
+
+
+def _build_npbind_bytes(np_comm_id: str) -> bytes:
+    buf = bytearray(0x80)
+    struct.pack_into(">I", buf, 0, 0xD294A018)
+    raw = np_comm_id.encode("ascii") + b"\x00"
+    buf.extend(struct.pack(">HH", 0x0010, len(raw)))
+    buf.extend(raw)
+    return bytes(buf)
+
+
+def _build_trp_v3_bytes(entries: list[tuple[str, bytes, int]]) -> bytes:
+    header_size = 0x60
+    table_size = len(entries) * 64
+    buf = bytearray(header_size + table_size)
+    for i, (name, payload, flags) in enumerate(entries):
+        entry_off = header_size + i * 64
+        raw_name = name.encode("ascii")[:31]
+        buf[entry_off : entry_off + len(raw_name)] = raw_name
+        data_off = len(buf)
+        struct.pack_into(">QQI", buf, entry_off + 32, data_off, len(payload), flags)
+        buf.extend(payload)
+    struct.pack_into(">IIQII", buf, 0, 0xDCA24D00, 3, len(buf), len(entries), 64)
+    return bytes(buf)
+
+
+def _ps4_png() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "purple").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _encrypt_esfm(trophy_key_hex: str, np_comm_id: str, xml: bytes) -> bytes:
+    """Build a PS4 ESFM blob the way Sony does: iv || AES-128-CBC(per-title key)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key = bytes.fromhex(trophy_key_hex)
+    padded_id = np_comm_id.encode("ascii").ljust(16, b"\x00")[:16]
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    title_key = enc.update(padded_id) + enc.finalize()
+    pad = 16 - (len(xml) % 16)
+    body = xml + bytes([pad]) * pad
+    iv = hashlib.sha256(padded_id).digest()[:16]
+    enc2 = Cipher(algorithms.AES(title_key), modes.CBC(iv)).encryptor()
+    return iv + enc2.update(body) + enc2.finalize()
+
+
+def _build_ps4_trophy_local_db(path: Path, earned_count: int = 1) -> bytes:
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE tbl_trophy_title (id INTEGER PRIMARY KEY, trophy_title_id TEXT, title TEXT, status INTEGER);
+            CREATE TABLE tbl_trophy_group (title_id INTEGER, groupid INTEGER, title TEXT);
+            CREATE TABLE tbl_trophy_flag (
+                title_id INTEGER, trophyid INTEGER, groupid INTEGER, title TEXT, description TEXT,
+                grade TEXT, unlocked INTEGER, hidden INTEGER, time_unlocked TEXT
+            );
+            INSERT INTO tbl_trophy_title VALUES (1, 'NPWR09071_00', 'GRAVITY RUSH 2', 0);
+            INSERT INTO tbl_trophy_group VALUES (1, 0, 'Main');
+            """
+        )
+        conn.execute(
+            "INSERT INTO tbl_trophy_flag VALUES (1, 0, 0, 'First Fall', 'Cleared intro', 'B', 1, 0, '2025-05-01T12:00:00Z')"
+        )
+        unlocked2 = 1 if earned_count >= 2 else 0
+        ts2 = "2025-05-02T12:00:00Z" if unlocked2 else "0001-01-01T00:00:00Z"
+        conn.execute(
+            "INSERT INTO tbl_trophy_flag VALUES (1, 1, 0, 'Second Fall', 'Cleared stage 2', 'B', ?, 0, ?)",
+            (unlocked2, ts2),
+        )
+    return path.read_bytes()
+
+
+class TestPs4TrophiesAndSaves(unittest.TestCase):
+    def test_ava1_ps4_and_npbind_allowlist(self) -> None:
+        from backend.providers import ava1_provider
+        from backend.providers.base import ProviderError
+
+        prov = ava1_provider.Ava1Provider("192.0.2.10", 9120)
+        for ok_path in (
+            "/user/trophy/conf/NPWR09071_00/TROPHY.TRP",
+            "/user/home/1152288f/trophy/data",
+            "/user/home/1152288f/trophy/data/NPWR09071_00",
+            "/data/playvault_trophy/manifest.json",
+            "/data/playvault_trophy/NPWR09071_00/TRPTITLE.DAT",
+        ):
+            prov._validate_path(ok_path)
+
+        for bad_path in (
+            "/user/trophy/conf/../evil",
+            "/system_data/priv/other/secret.db",
+            "/mnt/pfs/trophy/1152288f/data/sce_trop/trophy_local.db",
+            "/data/playvault_trophy/../../etc/passwd",
+        ):
+            with self.assertRaises(ProviderError):
+                prov._validate_path(bad_path)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "out.bin"
+            with patch.object(ava1_provider, "read_helper_fs_bytes", return_value=b"ok"):
+                with self.assertRaises(ProviderError):
+                    prov.download_file("/system_data/priv/appmeta/PPSA38500/trophy2/npbind.dat", dest, unsafe_read=False)
+                for np_path in (
+                    "/system_data/priv/appmeta/PPSA38500/trophy2/npbind.dat",
+                    "/system_data/priv/appmeta/CUSA04934/npbind.dat",
+                    "/system_data/priv/appmeta/external/CUSA04934/npbind.dat",
+                ):
+                    prov.download_file(np_path, dest, unsafe_read=True)
+                    self.assertEqual(dest.read_bytes(), b"ok")
+                with self.assertRaises(ProviderError):
+                    prov.download_file("/system_data/priv/other/secret.db", dest, unsafe_read=True)
+
+    @unittest.skipUnless(HAS_FULL_STACK, "fastapi/Pillow required")
+    def test_ps4_trophy_sync_and_trophy2_prune_safety(self) -> None:
+        from backend import queries
+        from backend.parsers.t2pd import TrophyState
+        from backend.providers import ava1_provider
+
+        home = "/user/home/11521a9f"
+        ps5_group = "NPWR38500_00"
+        ps4_group = "NPWR09071_00"
+        ps5_trp_root = f"{home}/trophy2/nobackup/data"
+        ps4_data_root = f"{home}/trophy/data"
+        ps4_conf = f"/user/trophy/conf/{ps4_group}"
+        trophy_key = "00112233445566778899AABBCCDDEEFF"
+
+        png = io.BytesIO()
+        Image.new("RGB", (64, 64), "blue").save(png, format="PNG")
+        png_bytes = png.getvalue()
+
+        package = {
+            "tropconf.json": b'{"defaultLanguage":"en-US","trophies":[{"id":"5","grade":"B"}]}',
+            "tropmeta_en-US.json": b'{"metadata":{"titleMetadata":{"name":"PS5 Fixture"},"trophyMetadata":[{"id":"5","name":"PS5 Cup"}]}}',
+        }
+        ucp = bytearray(0x60 + len(package) * 64)
+        struct.pack_into(">I", ucp, 0, 0xB228C60A)
+        struct.pack_into(">II", ucp, 0x10, len(package), 64)
+        for i, (name, payload) in enumerate(package.items()):
+            entry = 0x60 + i * 64
+            ucp[entry:entry + len(name)] = name.encode()
+            struct.pack_into(">QQ", ucp, entry + 32, len(ucp), len(payload))
+            ucp.extend(payload)
+
+        conf_xml = (
+            '<trophyconf version="1.1" platform="ps4">'
+            f"<npcommid>{ps4_group}</npcommid>"
+            '<group id="001"/>'
+            '<trophy id="000" hidden="no" ttype="P" pid="-1"/>'
+            '<trophy id="001" hidden="yes" ttype="B" pid="000"/>'
+            '<trophy id="002" hidden="no" ttype="S" pid="-1" gid="001"/>'
+            "</trophyconf>"
+        ).encode()
+        meta_xml = (
+            '<trophyconf version="1.1" platform="ps4">'
+            "<title-name>重力异想世界2</title-name>"
+            '<group id="001"><name>瑞雯的选择</name></group>'
+            '<trophy id="000" hidden="no" ttype="P" pid="-1"><name>终极操控使</name><detail>收集全部奖杯</detail></trophy>'
+            '<trophy id="001" hidden="yes" ttype="B" pid="000"><name>凯特升起</name><detail>返回班加</detail></trophy>'
+            '<trophy id="002" hidden="no" ttype="S" pid="-1" gid="001"><name>DLC 银杯</name><detail>完成番外</detail></trophy>'
+            "</trophyconf>"
+        ).encode()
+
+        trp_bytes = _build_trp_v3_bytes(
+            [
+                ("TROPCONF.ESFM", _encrypt_esfm(trophy_key, ps4_group, conf_xml), 3),
+                ("TROP_11.ESFM", _encrypt_esfm(trophy_key, ps4_group, meta_xml), 3),
+                ("ICON0.PNG", png_bytes, 0),
+                ("TROP000.PNG", png_bytes, 0),
+                ("TROP001.PNG", png_bytes, 0),
+                ("TROP002.PNG", png_bytes, 0),
+            ]
+        )
+
+        states = [
+            TrophyState(trophy_id=0, earned=False, earned_at=0),
+            TrophyState(trophy_id=1, earned=True, earned_at=1_750_000_123),
+            TrophyState(trophy_id=2, earned=False, earned_at=0),
+        ]
+        fake_dumper = Mock()
+        fake_dumper.load_states.return_value = ({ps4_group: states}, [])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixture = root / "official.db"
+            with sqlite3.connect(fixture) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE tbl_contentinfo (
+                        titleId TEXT, titleName TEXT, is3rdPartyVideoApp INT, categoryType INT, metaDataPath TEXT
+                    );
+                    INSERT INTO tbl_contentinfo VALUES
+                        ('PPSA38500', 'PS5 Fixture', 0, 0, '/system_data/priv/appmeta/PPSA38500'),
+                        ('CUSA04934', 'GRAVITY RUSH 2', 0, 0, '/system_data/priv/appmeta/CUSA04934');
+                    CREATE TABLE tbl_iconinfo_11521a9f(titleId TEXT, playedTimeOnConsole INT);
+                    INSERT INTO tbl_iconinfo_11521a9f VALUES('PPSA38500', 3600), ('CUSA04934', 1800);
+                    """
+                )
+
+            files = {
+                f"{home}/username.dat": b"Player\x00",
+                "/system_data/priv/mms/app.db": fixture.read_bytes(),
+                f"/user/trophy2/nobackup/conf/{ps5_group}/TROPHY.UCP": bytes(ucp),
+                f"{ps5_trp_root}/{ps5_group}/TRPTITLE.DAT": _build_minimal_t2pd_bytes(),
+                "/system_data/priv/appmeta/PPSA38500/trophy2/npbind.dat": _build_npbind_bytes(ps5_group),
+                "/system_data/priv/appmeta/CUSA04934/npbind.dat": _build_npbind_bytes(ps4_group),
+                f"{ps4_conf}/TROPHY.TRP": trp_bytes,
+                f"{ps4_data_root}/{ps4_group}/trophy.img": b"\x00" * 64,
+                f"{ps4_data_root}/{ps4_group}/sealedkey": b"\x00" * 96,
+                "/user/appmeta/PPSA38500/icon0.png": png_bytes,
+                "/user/appmeta/CUSA04934/icon0.png": png_bytes,
+            }
+            children = {
+                "/user/home": ["11521a9f"],
+                ps5_trp_root: [ps5_group],
+                f"{ps5_trp_root}/{ps5_group}": ["TRPTITLE.DAT"],
+                f"/user/trophy2/nobackup/conf/{ps5_group}": ["TROPHY.UCP"],
+                ps4_data_root: [ps4_group],
+                f"{ps4_data_root}/{ps4_group}": ["trophy.img", "sealedkey"],
+                "/user/trophy/conf": [ps4_group],
+                ps4_conf: ["TROPHY.TRP"],
+                "/system_data/priv/mms": ["app.db"],
+                f"{home}/savedata": [],
+                "/user/appmeta": ["PPSA38500", "CUSA04934"],
+                "/user/appmeta/PPSA38500": ["icon0.png"],
+                "/user/appmeta/CUSA04934": ["icon0.png"],
+                "/user/av_contents/photo": [],
+                "/user/av_contents/video": [],
+            }
+
+            def list_files(_host, _port, path):
+                if path not in children:
+                    return {"ok": False, "error": {"reason": "path_error"}}
+                return {
+                    "ok": True,
+                    "entries": [
+                        {
+                            "name": name,
+                            "kind": "file" if f"{path}/{name}" in files else "dir",
+                            "size": len(files.get(f"{path}/{name}", b"")) if f"{path}/{name}" in files else (
+                                2097152 if name == "trophy.img" else 0
+                            ),
+                            "mtime": 1_750_000_200,
+                        }
+                        for name in children[path]
+                    ],
+                }
+
+            def read_file(_host, _port, path, _limit, **kwargs):
+                if path not in files:
+                    raise ava1_provider.HelperReadError("path_error", "not found")
+                return files[path]
+
+            with (
+                patch.object(db_mod, "DB_PATH", root / "playvault.db"),
+                patch.multiple(
+                    sync_mod,
+                    DATA_DIR=root,
+                    ASSETS_DIR=root / "assets",
+                    GAMES_ASSETS_DIR=root / "assets/games",
+                    PROFILE_ASSETS_DIR=root / "assets/profile",
+                    TROPHY_ASSETS_DIR=root / "assets/trophies",
+                    Ps4TrophyDumper=Mock(return_value=fake_dumper),
+                    _live_state=dict(sync_mod._live_state),
+                ),
+                patch.multiple(
+                    main_mod,
+                    DATA_DIR=root,
+                    ASSETS_DIR=root / "assets",
+                    THUMBS_DIR=root / "media/thumbs",
+                ),
+                patch.object(queries, "DATA_DIR", root),
+                patch.object(setup_mod, "saved_key", return_value=trophy_key),
+                patch.object(ava1_provider, "read_helper_status", return_value={"state": "reachable"}),
+                patch.object(sync_mod, "read_helper_status", return_value={"state": "reachable", "save_snapshot_v1": False}),
+                patch.object(ava1_provider, "read_helper_fs_list", side_effect=list_files),
+                patch.object(ava1_provider, "read_helper_fs_bytes", side_effect=read_file),
+                patch.object(ava1_provider.Ava1Provider, "lookup_title_name", return_value=""),
+            ):
+                db_mod.init_db()
+                for key, val in {"sync_provider": "ava1", "console_addr": "192.0.2.10", "ava1_port": 9120}.items():
+                    db_mod.set_setting(key, str(val))
+
+                first = sync_mod.run_sync("manual")
+                self.assertEqual(first["status"], "ok", first)
+                self.assertEqual(first["summary"]["warnings"], [], first)
+                fake_dumper.load_states.assert_called_once()
+
+                client = TestClient(main_mod.app)
+                overview = client.get("/api/trophies").json()
+                sets_map = {s["np_comm_id"]: s for s in overview["sets"]}
+                self.assertIn(ps5_group, sets_map)
+                ps4_set = sets_map[ps4_group]
+                self.assertEqual(ps4_set["platform"], "PS4")
+                self.assertEqual(ps4_set["name"], "重力异想世界2")
+                self.assertEqual(ps4_set["total_count"], 3)
+                self.assertEqual(ps4_set["earned_count"], 1)
+                self.assertTrue(ps4_set["icon_url"])
+                self.assertEqual(overview["ps4_status"], {"sets": 1, "games": 1, "key_configured": True})
+
+                icon_resp = client.get(ps4_set["icon_url"])
+                self.assertEqual(icon_resp.status_code, 200)
+                self.assertTrue(icon_resp.content.startswith(b"\x89PNG"))
+
+                detail = client.get(f"/api/trophies/{ps4_group}")
+                self.assertEqual(detail.status_code, 200)
+                body = detail.json()
+                self.assertEqual(body["set"]["platform"], "PS4")
+                trophies = {t["trophy_id"]: t for t in body["trophies"]}
+                self.assertEqual(trophies[0]["name"], "终极操控使")
+                self.assertTrue(trophies[0]["icon_url"])
+                self.assertTrue(trophies[1]["earned"])
+                self.assertEqual(trophies[1]["earned_at"], 1_750_000_123)
+                self.assertEqual(trophies[2]["group_id"], "0001")
+                self.assertFalse(trophies[2]["earned"])
+
+                games = {g["title_id"]: g for g in client.get("/api/games").json()["games"]}
+                self.assertEqual(games["CUSA04934"]["trophy_set_id"], ps4_group)
+                self.assertEqual(games["CUSA04934"]["trophies"]["earned_count"], 1)
+                self.assertEqual(games["PPSA38500"]["trophy_set_id"], ps5_group)
+
+                # Trophy2 prune must NOT drop the PS4 set when Trophy2 sets rotate
+                ps5_group_2 = "NPWR38501_00"
+                children[ps5_trp_root] = [ps5_group_2]
+                children[f"{ps5_trp_root}/{ps5_group_2}"] = ["TRPTITLE.DAT"]
+                children[f"/user/trophy2/nobackup/conf/{ps5_group_2}"] = ["TROPHY.UCP"]
+                files[f"/user/trophy2/nobackup/conf/{ps5_group_2}/TROPHY.UCP"] = bytes(ucp)
+                files[f"{ps5_trp_root}/{ps5_group_2}/TRPTITLE.DAT"] = _build_minimal_t2pd_bytes()
+                second = sync_mod.run_sync("manual")
+                self.assertEqual(second["status"], "ok")
+                after_prune_ids = {s["np_comm_id"] for s in client.get("/api/trophies").json()["sets"]}
+                self.assertNotIn(ps5_group, after_prune_ids)
+                self.assertIn(ps5_group_2, after_prune_ids)
+                self.assertIn(ps4_group, after_prune_ids)
+
+                # Without the trophy key the definitions stay encrypted and no set row is written
+                with patch.object(setup_mod, "saved_key", return_value=""), patch.object(
+                    setup_mod, "PS4_TROPHY_KEY", ""
+                ), patch.object(setup_mod, "BUILTIN_TROPHY_KEY_HEX", ""):
+                    db_mod.set_setting(f"ps4_trp_sig_{ps4_group}", "")
+                    third = sync_mod.run_sync("manual")
+                    self.assertEqual(third["status"], "ok")
+                    self.assertTrue(
+                        any("trophy key" in w for w in third["summary"]["warnings"]),
+                        third["summary"]["warnings"],
+                    )
+                    self.assertEqual(
+                        client.get("/api/trophies").json()["ps4_status"]["key_configured"], False
+                    )
+
+    @unittest.skipUnless(HAS_FULL_STACK, "fastapi required")
+    def test_ps4_trophy_setup_key_lifecycle_and_endpoints(self) -> None:
+        from backend import queries
+        from backend.providers import ava1_provider
+
+        key_hex = "21F41A6BAD8A1D3ECA7AD586C101B7A9"
+        np_id = "NPWR09071_00"
+        conf_xml = (
+            '<trophyconf version="1.1" platform="ps4">'
+            f"<npcommid>{np_id}</npcommid>"
+            '<trophy id="000" hidden="no" ttype="P" pid="-1"/>'
+            '<trophy id="001" hidden="no" ttype="B" pid="000"/>'
+            "</trophyconf>"
+        ).encode()
+        meta_xml = (
+            '<trophyconf version="1.1" platform="ps4">'
+            "<title-name>Fixture Set</title-name>"
+            '<trophy id="000" hidden="no" ttype="P" pid="-1"><name>Plat</name><detail>All</detail></trophy>'
+            '<trophy id="001" hidden="no" ttype="B" pid="000"><name>First</name><detail>Start</detail></trophy>'
+            "</trophyconf>"
+        ).encode()
+        trp_bytes = _build_trp_v3_bytes(
+            [
+                ("TROPCONF.ESFM", _encrypt_esfm(key_hex, np_id, conf_xml), 3),
+                ("TROP_01.ESFM", _encrypt_esfm(key_hex, np_id, meta_xml), 3),
+                ("ICON0.PNG", _ps4_png(), 0),
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = {f"/user/trophy/conf/{np_id}/TROPHY.TRP": trp_bytes}
+            children = {
+                "/user/trophy/conf": [np_id],
+                f"/user/trophy/conf/{np_id}": ["TROPHY.TRP"],
+            }
+
+            def list_files(_host, _port, path):
+                if path not in children:
+                    return {"ok": False, "error": {"reason": "path_error"}}
+                return {
+                    "ok": True,
+                    "entries": [
+                        {
+                            "name": name,
+                            "kind": "file" if f"{path}/{name}" in files else "dir",
+                            "size": len(files.get(f"{path}/{name}", b"")),
+                            "mtime": 1_750_000_000,
+                        }
+                        for name in children[path]
+                    ],
+                }
+
+            def read_file(_host, _port, path, _limit, **kwargs):
+                if path not in files:
+                    raise ava1_provider.HelperReadError("path_error", "not found")
+                return files[path]
+
+            def download(_self, src, dest, unsafe_read=False, timeout_sec=300.0):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(files[src])
+                return dest
+
+            with (
+                patch.object(db_mod, "DB_PATH", root / "playvault.db"),
+                patch.multiple(
+                    main_mod,
+                    DATA_DIR=root,
+                    ASSETS_DIR=root / "assets",
+                    THUMBS_DIR=root / "media/thumbs",
+                ),
+                patch.object(queries, "DATA_DIR", root),
+                patch.object(setup_mod, "PS4_TROPHY_KEY", ""),
+                patch.object(ava1_provider, "read_helper_status", return_value={"state": "reachable"}),
+                patch.object(ava1_provider, "read_helper_fs_list", side_effect=list_files),
+                patch.object(ava1_provider, "read_helper_fs_bytes", side_effect=read_file),
+                patch.object(ava1_provider.Ava1Provider, "download_file", download),
+            ):
+                db_mod.init_db()
+                for key, val in {"sync_provider": "ava1", "console_addr": "192.0.2.10", "ava1_port": 9120}.items():
+                    db_mod.set_setting(key, str(val))
+                client = TestClient(main_mod.app)
+
+                with patch.object(setup_mod, "loader_reachable", return_value=False):
+                    setup = client.get("/api/trophies/ps4/setup").json()
+                self.assertTrue(setup["key_configured"])
+                self.assertEqual(setup["key_source"], "builtin")
+                self.assertFalse(setup["key_overridden"])
+                self.assertEqual(setup["loader"]["port"], 9021)
+                self.assertEqual(setup["loader"]["host"], "192.0.2.10")
+                self.assertFalse(setup["loader"]["reachable"])
+                self.assertNotIn("key", setup)
+                with patch.object(setup_mod, "loader_reachable", return_value=True):
+                    self.assertTrue(client.get("/api/trophies/ps4/setup").json()["loader"]["reachable"])
+
+                # malformed key -> 400, nothing stored
+                bad = client.put("/api/trophies/ps4/key", json={"key": "zz"})
+                self.assertEqual(bad.status_code, 400)
+                self.assertEqual(db_mod.get_settings().get("ps4_trophy_key", ""), "")
+                self.assertEqual(setup_mod.resolve_key()[1], "builtin")
+
+                # valid key: stored, verified against the console pack, and the
+                # per-set TRP cache is dropped so the next sync re-extracts.
+                db_mod.set_setting(f"ps4_trp_sig_{np_id}", "1:2")
+                db_mod.set_setting(f"ps4_trp_locked_{np_id}", "1")
+                with patch.object(main_mod, "run_sync", Mock()):
+                    saved = client.put("/api/trophies/ps4/key", json={"key": key_hex.lower()})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                body = saved.json()
+                self.assertTrue(body["key_configured"])
+                self.assertEqual(body["key_source"], "settings")
+                self.assertTrue(body["verified"]["ok"], body)
+                self.assertEqual(body["verified"]["checked"], 1)
+                self.assertEqual(body["verified"]["titles"], ["Fixture Set"])
+                self.assertEqual(body["verified"]["trophy_count"], 2)
+                self.assertNotIn(key_hex.lower(), saved.text)
+                self.assertEqual(db_mod.get_settings().get(f"ps4_trp_sig_{np_id}", ""), "")
+
+                self.assertTrue(client.get("/api/trophies").json()["ps4_status"]["key_configured"])
+                again = client.post("/api/trophies/ps4/verify")
+                self.assertEqual(again.status_code, 200, again.text)
+                self.assertTrue(again.json()["verified"]["ok"])
+
+                # wrong key is reported as a failed verification, not a crash
+                with patch.object(main_mod, "run_sync", Mock()):
+                    wrong = client.put("/api/trophies/ps4/key", json={"key": "00112233445566778899aabbccddeeff"})
+                self.assertEqual(wrong.status_code, 200)
+                self.assertFalse(wrong.json()["verified"]["ok"])
+                self.assertEqual(wrong.json()["verified"]["reason"], "decrypt_failed")
+
+                # port only
+                port_only = client.put("/api/trophies/ps4/key", json={"loader_port": 9121, "verify": False})
+                self.assertEqual(port_only.status_code, 200)
+                self.assertEqual(port_only.json()["loader"]["port"], 9121)
+                self.assertEqual(port_only.json()["key_source"], "settings")
+                self.assertEqual(client.put("/api/trophies/ps4/key", json={"loader_port": 0}).status_code, 400)
+
+                # clearing falls back to the environment variable, then to nothing
+                with patch.object(main_mod, "run_sync", Mock()):
+                    cleared = client.delete("/api/trophies/ps4/key")
+                self.assertEqual(cleared.status_code, 200)
+                self.assertEqual(cleared.json()["key_source"], "builtin")
+                self.assertFalse(cleared.json()["key_overridden"])
+                with patch.object(setup_mod, "PS4_TROPHY_KEY", key_hex):
+                    env_body = client.get("/api/trophies/ps4/setup").json()
+                    self.assertTrue(env_body["key_configured"])
+                    self.assertEqual(env_body["key_source"], "env")
+                    self.assertTrue(env_body["key_overridden"])
+                    self.assertEqual(client.post("/api/trophies/ps4/verify").status_code, 200)
+                builtin_body = client.get("/api/trophies/ps4/setup").json()
+                self.assertEqual(builtin_body["key_source"], "builtin")
+                self.assertEqual(client.post("/api/trophies/ps4/verify").status_code, 200)
+                with patch.object(setup_mod, "BUILTIN_TROPHY_KEY_HEX", ""):
+                    self.assertFalse(client.get("/api/trophies/ps4/setup").json()["key_configured"])
+                    self.assertEqual(client.post("/api/trophies/ps4/verify").status_code, 400)
+
 
 
 if __name__ == "__main__":

@@ -6649,6 +6649,102 @@ body.is-editorial-view .glass-panel {
 .conn-pair-code { margin: 8px 0; }
 .settings-select { width: min(52%, 13rem); min-width: 0; }
 
+/* PS4 trophy notice */
+/* PS4 trophy onboarding card + setup dialog */
+.ps4-setup-card {
+  margin: 0 0 16px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: linear-gradient(160deg, rgba(70, 110, 190, 0.14), rgba(255, 255, 255, 0.03));
+}
+
+.ps4-setup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+
+.ps4-setup-desc {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+
+.ps4-steps {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--text-dim);
+}
+
+.ps4-steps li + li {
+  margin-top: 4px;
+}
+
+.ps4-setup-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps4setup-card {
+  max-width: 560px;
+}
+
+.ps4-status-list {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.ps4-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.ps4-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted, rgba(255, 255, 255, 0.35));
+  flex: none;
+}
+
+.ps4-status.is-ok .ps4-status-dot {
+  background: #4ad48c;
+  box-shadow: 0 0 8px rgba(74, 212, 140, 0.55);
+}
+
+.ps4-status.is-missing .ps4-status-dot {
+  background: #e6a23c;
+  box-shadow: 0 0 8px rgba(230, 162, 60, 0.45);
+}
+
+.ps4-status.is-ok .ps4-status-text {
+  color: var(--text-main, inherit);
+}
+
+.trophy-hint {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

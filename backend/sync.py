@@ -17,6 +17,7 @@ from typing import Iterator
 from .ava1_status import read_helper_status
 from .config import (
     ASSETS_DIR,
+    CONSOLE_ADDR,
     DATA_DIR,
     DEFAULT_SYNC_INTERVAL_SEC,
     GAMES_ASSETS_DIR,
@@ -46,10 +47,13 @@ from .save_sync import engine_save_export_enabled, scan_engine_saves, scan_ftp_s
 from .parsers.npbind import parse_npbind
 from .parsers.t2pd import parse_trophy_states
 from .parsers.trophy_level import game_progress_pct
+from .parsers.trp import extract_trp_assets_and_metadata
 from .parsers.ucp import parse_ucp_and_extract_icons
 from .parsers.uds import parse_uds_events, parse_uds_stats
 from .providers import ConsoleProvider, ProviderError, create_provider, get_connection_config
 from .providers.ava1_provider import Ava1Provider
+from .ps4_trophy_dump import Ps4TrophyDumper
+from .ps4_trophy_setup import resolve_key as resolve_ps4_trophy_key
 
 _TITLE_IN_PATH_RE = re.compile(r"/(PPSA\d{5}|CUSA\d{5})/")
 _NPWR_DIR_RE = re.compile(r"^NPWR\d{5}_\d{2}$")
@@ -463,13 +467,20 @@ def _sync_games_and_assets(
                         tmp_hero.unlink(missing_ok=True)
 
             trophy_set_id = str(ex.get("trophy_set_id") or "")
-            if is_inst and not trophy_set_id and tid.startswith("PPSA"):
+            if is_inst and not trophy_set_id and tid.startswith(("PPSA", "CUSA")):
                 meta_dir = str(adb.get("metadata_dir") or "").strip()
                 npbind_paths = []
-                if meta_dir.startswith("/") and ".." not in meta_dir:
-                    npbind_paths.append(f"{meta_dir}/trophy2/npbind.dat")
-                npbind_paths.append(f"/system_data/priv/appmeta/{tid}/trophy2/npbind.dat")
-                npbind_paths.append(f"/user/app/{tid}/sce_sys/trophy2/npbind.dat")
+                if tid.startswith("PPSA"):
+                    if meta_dir.startswith("/") and ".." not in meta_dir:
+                        npbind_paths.append(f"{meta_dir}/trophy2/npbind.dat")
+                    npbind_paths.append(f"/system_data/priv/appmeta/{tid}/trophy2/npbind.dat")
+                    npbind_paths.append(f"/user/app/{tid}/sce_sys/trophy2/npbind.dat")
+                else:
+                    if meta_dir.startswith("/system_data/priv/appmeta/") and ".." not in meta_dir:
+                        npbind_paths.append(f"{meta_dir}/npbind.dat")
+                    fallback_np = f"/system_data/priv/appmeta/{tid}/npbind.dat"
+                    if fallback_np not in npbind_paths:
+                        npbind_paths.append(fallback_np)
                 tmp_np = DATA_DIR / "tmp_sync" / f"np_{tid}_{uuid.uuid4().hex[:6]}.dat"
                 for npath in npbind_paths:
                     try:
@@ -605,6 +616,7 @@ def _sync_trophies(
         np_dirs = cli.list_dir(data_root)
     except ProviderError as exc:
         summary["warnings"].append(f"trophy dir list: {exc}")
+        _sync_ps4_trophies(cli, uid, uid_hex, npbind_by_title, preferred_lang, now, summary)
         return
 
     title_for_set = {np_id: tid for tid, np_id in npbind_by_title.items()}
@@ -916,9 +928,507 @@ def _sync_trophies(
         with db_session(write=True) as conn:
             ph = ",".join("?" for _ in seen_user_np_ids)
             conn.execute(
-                f"DELETE FROM user_trophy_sets WHERE uid = ? AND np_comm_id NOT IN ({ph})",
+                f"DELETE FROM user_trophy_sets WHERE uid = ? AND np_comm_id NOT IN ({ph}) "
+                "AND np_comm_id IN (SELECT np_comm_id FROM trophy_sets WHERE source = 'trophy2')",
                 [effective_uid, *seen_user_np_ids],
             )
+
+    _sync_ps4_trophies(cli, uid, uid_hex, npbind_by_title, preferred_lang, now, summary)
+
+
+def _recompute_trophy_set_totals(
+    conn,
+    effective_uid: int,
+    np_id: str,
+    *,
+    set_name: str,
+    alt_names: list[str],
+    groups_json: str,
+    set_icon: str,
+    set_source: str,
+    linked_tid: str,
+    now: int,
+) -> tuple[int, int]:
+    t_defs = conn.execute(
+        "SELECT trophy_id, grade FROM trophies WHERE np_comm_id = ?", (np_id,)
+    ).fetchall()
+    ut_map = {
+        int(r["trophy_id"]): dict(r)
+        for r in conn.execute(
+            "SELECT trophy_id, earned, earned_at FROM user_trophies WHERE uid = ? AND np_comm_id = ?",
+            (effective_uid, np_id),
+        ).fetchall()
+    }
+    counts = {g: {"earned": 0, "total": 0} for g in ("platinum", "gold", "silver", "bronze")}
+    t_rows_eval: list[dict] = []
+    earned_c = 0
+    last_earned = 0
+    for td in t_defs:
+        tid = int(td["trophy_id"])
+        ut = ut_map.get(tid) or {}
+        earned = bool(ut.get("earned"))
+        earned_at = int(ut.get("earned_at") or 0) if earned else 0
+        if earned:
+            earned_c += 1
+            last_earned = max(last_earned, earned_at)
+        g = td["grade"]
+        t_rows_eval.append({"grade": g, "earned": earned})
+        if g in counts:
+            counts[g]["total"] += 1
+            if earned:
+                counts[g]["earned"] += 1
+
+    total_c = len(t_defs)
+    pct = game_progress_pct(t_rows_eval)
+    ex_set = conn.execute("SELECT * FROM trophy_sets WHERE np_comm_id = ?", (np_id,)).fetchone()
+    eff_source = set_source
+    if ex_set and ex_set["source"] == "ps4_v1" and set_source == "ps4_trp":
+        # Keep the state-only marker when definitions land afterwards.
+        eff_source = ex_set["source"]
+
+    conn.execute(
+        """
+        INSERT INTO trophy_sets(
+            np_comm_id, title_id, name, alt_names, groups_json, ucp_lang, ucp_parse_ver, source, icon_path,
+            ucp_mtime, ucp_size, dat_mtime, dat_size,
+            total_count, earned_count,
+            platinum_earned, platinum_total,
+            gold_earned, gold_total,
+            silver_earned, silver_total,
+            bronze_earned, bronze_total,
+            progress_pct, last_earned_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(np_comm_id) DO UPDATE SET
+            title_id = CASE WHEN excluded.title_id != '' THEN excluded.title_id ELSE trophy_sets.title_id END,
+            name = CASE WHEN excluded.name != '' AND excluded.name != excluded.np_comm_id THEN excluded.name ELSE trophy_sets.name END,
+            alt_names = CASE WHEN excluded.alt_names != '[]' THEN excluded.alt_names ELSE trophy_sets.alt_names END,
+            groups_json = CASE WHEN excluded.groups_json != '[]' THEN excluded.groups_json ELSE trophy_sets.groups_json END,
+            ucp_parse_ver = excluded.ucp_parse_ver,
+            source = excluded.source,
+            icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophy_sets.icon_path END,
+            total_count = excluded.total_count,
+            earned_count = excluded.earned_count,
+            platinum_earned = excluded.platinum_earned,
+            platinum_total = excluded.platinum_total,
+            gold_earned = excluded.gold_earned,
+            gold_total = excluded.gold_total,
+            silver_earned = excluded.silver_earned,
+            silver_total = excluded.silver_total,
+            bronze_earned = excluded.bronze_earned,
+            bronze_total = excluded.bronze_total,
+            progress_pct = excluded.progress_pct,
+            last_earned_at = excluded.last_earned_at,
+            updated_at = excluded.updated_at
+        """,
+        (
+            np_id, linked_tid, set_name or np_id, json.dumps(alt_names, ensure_ascii=False),
+            groups_json, _UCP_PARSE_VER, eff_source, set_icon,
+            total_c, earned_c,
+            counts["platinum"]["earned"], counts["platinum"]["total"],
+            counts["gold"]["earned"], counts["gold"]["total"],
+            counts["silver"]["earned"], counts["silver"]["total"],
+            counts["bronze"]["earned"], counts["bronze"]["total"],
+            pct, last_earned, now,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO user_trophy_sets(
+            uid, np_comm_id, dat_mtime, dat_size, total_count, earned_count,
+            platinum_earned, platinum_total, gold_earned, gold_total,
+            silver_earned, silver_total, bronze_earned, bronze_total,
+            progress_pct, last_earned_at, updated_at
+        ) VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(uid, np_comm_id) DO UPDATE SET
+            total_count = excluded.total_count,
+            earned_count = excluded.earned_count,
+            platinum_earned = excluded.platinum_earned,
+            platinum_total = excluded.platinum_total,
+            gold_earned = excluded.gold_earned,
+            gold_total = excluded.gold_total,
+            silver_earned = excluded.silver_earned,
+            silver_total = excluded.silver_total,
+            bronze_earned = excluded.bronze_earned,
+            bronze_total = excluded.bronze_total,
+            progress_pct = excluded.progress_pct,
+            last_earned_at = excluded.last_earned_at,
+            updated_at = excluded.updated_at
+        """,
+        (
+            effective_uid, np_id, total_c, earned_c,
+            counts["platinum"]["earned"], counts["platinum"]["total"],
+            counts["gold"]["earned"], counts["gold"]["total"],
+            counts["silver"]["earned"], counts["silver"]["total"],
+            counts["bronze"]["earned"], counts["bronze"]["total"],
+            pct, last_earned, now,
+        ),
+    )
+    if linked_tid:
+        conn.execute(
+            "UPDATE games SET trophy_set_id = ? WHERE title_id = ? AND trophy_set_id = ''",
+            (np_id, linked_tid),
+        )
+    return total_c, earned_c
+
+
+def store_ps4_trophy_sets(
+    uid: int,
+    parsed_sets: list[dict],
+    *,
+    states_by_np: dict[str, list] | None = None,
+    now: int | None = None,
+    source: str = "ps4_trp",
+) -> dict[str, int]:
+    """Persist parsed PS4 trophy sets and unlock states into SQLite per user."""
+    effective_uid = int(uid)
+    ts_now = int(now if now is not None else time.time())
+    states_map = states_by_np or {}
+    sets_imported = 0
+    trophies_imported = 0
+    trophies_earned = 0
+    handled_nps: set[str] = set()
+
+    with db_session(write=True) as conn:
+        title_for_set: dict[str, str] = {}
+        for r in conn.execute("SELECT title_id, trophy_set_id FROM games WHERE trophy_set_id != ''").fetchall():
+            title_for_set.setdefault(r["trophy_set_id"], r["title_id"])
+        for r in conn.execute("SELECT np_comm_id, title_id FROM trophy_sets WHERE title_id != ''").fetchall():
+            title_for_set.setdefault(r["np_comm_id"], r["title_id"])
+        games_by_unique_name = _unique_name_title_map(conn)
+
+        for pset in parsed_sets:
+            np_id = str(pset.get("np_comm_id") or "").strip().upper()
+            if not _NPWR_DIR_RE.match(np_id):
+                continue
+            trophies_in = pset.get("trophies") or []
+            if not trophies_in:
+                continue
+            handled_nps.add(np_id)
+            t_dir = TROPHY_ASSETS_DIR / np_id
+            set_icon = str(pset.get("icon_path") or "")
+            if not set_icon and (t_dir / "icon0.png").is_file():
+                set_icon = f"trophies/{np_id}/icon0.png"
+
+            groups_out: list[dict] = []
+            for grp in pset.get("groups") or []:
+                gid4 = str(grp.get("id") or "0000")
+                g_icon = str(grp.get("icon_path") or "")
+                if not g_icon and (t_dir / f"gr{gid4}.png").is_file():
+                    g_icon = f"trophies/{np_id}/gr{gid4}.png"
+                groups_out.append(
+                    {
+                        "id": gid4,
+                        "name": str(grp.get("name") or ""),
+                        "is_base": bool(grp.get("is_base", gid4 == "0000")),
+                        "icon_path": g_icon or set_icon,
+                    }
+                )
+
+            existing_ut = {
+                int(r["trophy_id"]): dict(r)
+                for r in conn.execute(
+                    "SELECT trophy_id, earned, earned_at, pinned FROM user_trophies WHERE uid = ? AND np_comm_id = ?",
+                    (effective_uid, np_id),
+                ).fetchall()
+            }
+            override_states = {int(st.trophy_id): st for st in states_map.get(np_id, [])}
+
+            for t in trophies_in:
+                tid = int(t["trophy_id"])
+                t_icon = str(t.get("icon_path") or "")
+                if not t_icon and (t_dir / f"trop{tid:04d}.png").is_file():
+                    t_icon = f"trophies/{np_id}/trop{tid:04d}.png"
+                conn.execute(
+                    """
+                    INSERT INTO trophies(np_comm_id, trophy_id, group_id, grade, hidden, name, detail, target_value, uds_stat_id, icon_path)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?)
+                    ON CONFLICT(np_comm_id, trophy_id) DO UPDATE SET
+                        group_id = excluded.group_id,
+                        grade = CASE WHEN excluded.grade != 'unknown' THEN excluded.grade ELSE trophies.grade END,
+                        hidden = excluded.hidden,
+                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE trophies.name END,
+                        detail = CASE WHEN excluded.detail != '' THEN excluded.detail ELSE trophies.detail END,
+                        icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE trophies.icon_path END
+                    """,
+                    (
+                        np_id,
+                        tid,
+                        str(t.get("group_id") or "0000"),
+                        str(t.get("grade") or "unknown"),
+                        1 if t.get("hidden") else 0,
+                        str(t.get("name") or ""),
+                        str(t.get("detail") or ""),
+                        t_icon,
+                    ),
+                )
+                prev_ut = existing_ut.get(tid)
+                pinned = int((prev_ut or {}).get("pinned") or 0)
+                if tid in override_states:
+                    st = override_states[tid]
+                    has_state = True
+                    earned = 1 if st.earned else 0
+                    earned_at = int(st.earned_at or 0) if earned else 0
+                elif "earned" in t:
+                    has_state = True
+                    earned = 1 if t.get("earned") else 0
+                    earned_at = int(t.get("earned_at") or 0) if earned else 0
+                else:
+                    has_state = False
+                    earned = 0
+                    earned_at = 0
+
+                if has_state:
+                    conn.execute(
+                        """
+                        INSERT INTO user_trophies(uid, np_comm_id, trophy_id, earned, earned_at, pinned)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(uid, np_comm_id, trophy_id) DO UPDATE SET
+                            earned = excluded.earned,
+                            earned_at = excluded.earned_at
+                        """,
+                        (effective_uid, np_id, tid, earned, earned_at, pinned),
+                    )
+                    conn.execute(
+                        "UPDATE trophies SET earned = ?, earned_at = ? WHERE np_comm_id = ? AND trophy_id = ?",
+                        (earned, earned_at, np_id, tid),
+                    )
+
+            set_name = str(pset.get("name") or np_id)
+            alt_names = list(pset.get("alt_names") or [])
+            linked_tid = title_for_set.get(np_id, "")
+            if not linked_tid:
+                for cand_nm in [set_name, *alt_names]:
+                    linked_tid = games_by_unique_name.get(cand_nm.strip().lower(), "")
+                    if linked_tid:
+                        break
+            total_c, earned_c = _recompute_trophy_set_totals(
+                conn,
+                effective_uid,
+                np_id,
+                set_name=set_name,
+                alt_names=alt_names,
+                groups_json=json.dumps(groups_out, ensure_ascii=False),
+                set_icon=set_icon,
+                set_source=str(pset.get("source") or source),
+                linked_tid=linked_tid,
+                now=ts_now,
+            )
+            sets_imported += 1
+            trophies_imported += total_c
+            trophies_earned += earned_c
+
+        for np_id, states in states_map.items():
+            if np_id in handled_nps or not _NPWR_DIR_RE.match(np_id) or not states:
+                continue
+            ex_set = conn.execute("SELECT * FROM trophy_sets WHERE np_comm_id = ?", (np_id,)).fetchone()
+            t_defs = conn.execute("SELECT trophy_id FROM trophies WHERE np_comm_id = ?", (np_id,)).fetchall()
+            if not t_defs:
+                continue
+            known_tids = {int(r["trophy_id"]) for r in t_defs}
+            existing_ut = {
+                int(r["trophy_id"]): dict(r)
+                for r in conn.execute(
+                    "SELECT trophy_id, pinned FROM user_trophies WHERE uid = ? AND np_comm_id = ?",
+                    (effective_uid, np_id),
+                ).fetchall()
+            }
+            for st in states:
+                tid = int(st.trophy_id)
+                if tid not in known_tids:
+                    continue
+                pinned = int((existing_ut.get(tid) or {}).get("pinned") or 0)
+                earned = 1 if st.earned else 0
+                earned_at = int(st.earned_at or 0) if earned else 0
+                conn.execute(
+                    """
+                    INSERT INTO user_trophies(uid, np_comm_id, trophy_id, earned, earned_at, pinned)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid, np_comm_id, trophy_id) DO UPDATE SET
+                        earned = excluded.earned,
+                        earned_at = excluded.earned_at
+                    """,
+                    (effective_uid, np_id, tid, earned, earned_at, pinned),
+                )
+                conn.execute(
+                    "UPDATE trophies SET earned = ?, earned_at = ? WHERE np_comm_id = ? AND trophy_id = ?",
+                    (earned, earned_at, np_id, tid),
+                )
+
+            alt_names = []
+            if ex_set and ex_set["alt_names"]:
+                try:
+                    alt_names = json.loads(ex_set["alt_names"])
+                except json.JSONDecodeError:
+                    alt_names = []
+            total_c, earned_c = _recompute_trophy_set_totals(
+                conn,
+                effective_uid,
+                np_id,
+                set_name=str(ex_set["name"]) if ex_set else np_id,
+                alt_names=alt_names,
+                groups_json=str(ex_set["groups_json"]) if ex_set else "[]",
+                set_icon=str(ex_set["icon_path"]) if ex_set else "",
+                set_source=str(ex_set["source"]) if ex_set and str(ex_set["source"]).startswith("ps4") else source,
+                linked_tid=title_for_set.get(np_id) or (str(ex_set["title_id"]) if ex_set else ""),
+                now=ts_now,
+            )
+            sets_imported += 1
+            trophies_imported += total_c
+            trophies_earned += earned_c
+
+        if sets_imported > 0 or trophies_imported > 0:
+            bump_data_rev(conn)
+
+    return {
+        "sets_imported": sets_imported,
+        "trophies_imported": trophies_imported,
+        "trophies_earned": trophies_earned,
+    }
+
+
+def _sync_ps4_trophies(
+    cli: ConsoleProvider,
+    uid: int | None,
+    uid_hex: str,
+    npbind_by_title: dict[str, str],
+    preferred_lang: str,
+    now: int,
+    summary: dict,
+) -> None:
+    """Sync PS4 trophy definitions (TROPHY.TRP) and unlock states (TRPTITLE.DAT).
+
+    Definitions come from the readable ``/user/trophy/conf/<NPWR>/TROPHY.TRP``
+    container (PNG icons as-is, trophy text decrypted from ``*.ESFM`` when a
+    trophy key is configured in settings or ``PS4_TROPHY_KEY``). Unlock state and
+    timestamps live in a sealed per-title PFS image, so they are pulled through
+    the read-only helper payload driven by :mod:`backend.ps4_trophy_dump` when the
+    provider can talk to the console payload loader.
+    """
+    caps = cli.capabilities()
+    if not uid_hex or not caps.get("ps4_trophy_definitions"):
+        return
+    effective_uid = int(uid) if uid is not None else 0
+    settings = get_settings()
+    data_root = f"/user/home/{uid_hex}/trophy/data"
+    conf_root = "/user/trophy/conf"
+
+    trophy_key, _key_source, key_error = resolve_ps4_trophy_key()
+    if key_error:
+        summary["warnings"].append(f"PS4 trophy key: {key_error}")
+
+    user_np_ids: set[str] = set()
+    try:
+        for entry in cli.list_dir(data_root):
+            np_id = str(entry.get("name") or "")
+            if entry.get("kind") == "dir" and _NPWR_DIR_RE.match(np_id):
+                user_np_ids.add(np_id)
+    except ProviderError:
+        pass
+
+    conf_np_ids: set[str] = set()
+    try:
+        for entry in cli.list_dir(conf_root):
+            np_id = str(entry.get("name") or "")
+            if entry.get("kind") == "dir" and _NPWR_DIR_RE.match(np_id):
+                conf_np_ids.add(np_id)
+    except ProviderError:
+        pass
+
+    if not user_np_ids and not conf_np_ids:
+        return
+
+    with db_session() as conn:
+        stored_ps4_sets = {
+            str(r["np_comm_id"])
+            for r in conn.execute(
+                "SELECT np_comm_id FROM trophy_sets WHERE source LIKE 'ps4%'"
+            ).fetchall()
+        }
+
+    # 1. Trophy definitions and icons from the readable TROPHY.TRP container.
+    for np_id in sorted(conf_np_ids | (user_np_ids & conf_np_ids)):
+        conf_dir = f"{conf_root}/{np_id}"
+        try:
+            conf_entries = {str(e.get("name") or ""): e for e in cli.list_dir(conf_dir)}
+        except ProviderError:
+            continue
+        trp_meta = conf_entries.get("TROPHY.TRP")
+        if not trp_meta or int(trp_meta.get("size") or 0) <= 0:
+            continue
+        trp_sig = f"{int(trp_meta.get('mtime') or 0)}:{int(trp_meta.get('size') or 0)}"
+        sig_key = f"ps4_trp_sig_{np_id}"
+        needs_key_key = f"ps4_trp_locked_{np_id}"
+        assets_ready = (TROPHY_ASSETS_DIR / np_id / "icon0.png").is_file()
+        stored_ready = np_id in stored_ps4_sets and assets_ready
+        if settings.get(sig_key, "") == trp_sig and stored_ready and not (
+            trophy_key and settings.get(needs_key_key)
+        ):
+            continue
+        tmp_trp = DATA_DIR / "tmp_sync" / f"trp_{np_id}_{uuid.uuid4().hex[:6]}.trp"
+        try:
+            cli.download_file(f"{conf_dir}/TROPHY.TRP", tmp_trp, timeout_sec=120.0)
+            extracted = extract_trp_assets_and_metadata(
+                tmp_trp,
+                np_id,
+                TROPHY_ASSETS_DIR / np_id,
+                preferred_lang=preferred_lang,
+                trophy_key=trophy_key,
+            )
+            if extracted.get("has_metadata"):
+                res = store_ps4_trophy_sets(effective_uid, [extracted], now=now, source="ps4_trp")
+                summary["trophies_synced"] += res["sets_imported"]
+                set_setting(sig_key, trp_sig)
+                set_setting(needs_key_key, "")
+            elif extracted.get("metadata_locked"):
+                set_setting(needs_key_key, "1")
+                summary["warnings"].append(
+                    f"PS4 trophy {np_id}: trophy text is encrypted; set the PS4 trophy key in settings to decode it"
+                )
+            else:
+                set_setting(sig_key, trp_sig)
+                summary["warnings"].append(f"PS4 trophy {np_id}: TROPHY.TRP contains no trophy metadata")
+        except Exception as exc:
+            summary["warnings"].append(f"PS4 TRP {np_id}: {exc}")
+        finally:
+            tmp_trp.unlink(missing_ok=True)
+
+    # 2. Unlock state and timestamps from the sealed per-title trophy.img container.
+    if not caps.get("ps4_trophy_states"):
+        return
+    img_meta: dict[str, dict] = {}
+    for np_id in sorted(user_np_ids):
+        try:
+            for entry in cli.list_dir(f"{data_root}/{np_id}"):
+                if str(entry.get("name") or "") == "trophy.img" and entry.get("kind") == "file":
+                    img_meta[np_id] = {
+                        "mtime": int(entry.get("mtime") or 0),
+                        "size": int(entry.get("size") or 0),
+                    }
+                    break
+        except ProviderError:
+            continue
+
+    if not img_meta:
+        return
+
+    host = str(getattr(cli, "host", "") or CONSOLE_ADDR).strip()
+    if not host:
+        summary["warnings"].append("PS4 trophy helper: console address is unknown")
+        return
+    try:
+        states_map, dump_warnings = Ps4TrophyDumper(host).load_states(
+            cli, uid_hex=uid_hex, titles=img_meta
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        summary["warnings"].append(f"PS4 trophy helper: {exc}")
+        return
+    for warning in dump_warnings:
+        summary["warnings"].append(warning)
+    if states_map:
+        res = store_ps4_trophy_sets(
+            effective_uid, [], states_by_np=states_map, now=now, source="ps4_v1"
+        )
+        summary["trophies_synced"] += res["sets_imported"]
 
 
 def _read_console_file_bytes(cli: ConsoleProvider, remote_path: str, size_hint: int = 0) -> bytes | None:
@@ -1194,7 +1704,8 @@ def scan_game_saves(title_id: str, uid: int) -> dict:
         online = (_poll_helper(cfg) or {}).get("state") == "reachable" if direct else cli.probe_online()
         if not online:
             raise ProviderError("PS5 当前离线，请先开机后再试")
-        return _scan_saves(save_scan_source(cfg), cli, cfg, uid, str(prof["uid_hex"]).lower())
+        uid_hex = str(prof["uid_hex"]).lower()
+        return _scan_saves(save_scan_source(cfg), cli, cfg, uid, uid_hex)
     finally:
         cli.close()
 

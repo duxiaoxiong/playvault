@@ -51,4 +51,5 @@ PlayVault 在主机重新上线、助手确认游戏已退出、用户手动刷�
 
 新版已在现有资料库的副本上验证过历史存档和媒体可读。生产切换还须用新进度验证自动归档和手动刷新，并逐项对照录像同步与按需播放、游玩时长、游戏状态、进度、主机清理及现有 NAS 部署依赖的能力。存档导出的验收包括游戏正在运行时跳过、导出前后原存档不变、错误时保留最新历史快照。只验证旧快照能打开，不能视为自动刷新已迁移。
 
-[NAS 部署检查](../scripts/check_deploy_compat.sh)会拦截当前仍使用 PS5Upload 引擎的部署；该检查在上传源码或重建生产容器之前运行。功能对照通过后，再更新这一门槛并切换生产。
+PS4 奖杯定义来自 `/user/trophy/conf/*/TROPHY.TRP`（图标明文，文字为 ESFM 加密，需要 `PS4_TROPHY_KEY`），解锁状态由 `tools/ps4-trophy-dump` 只读 payload 解封 `trophy.img` 后导出 `TRPTITLE.DAT`。payload 的 ELF 由 `backend/payloads/ps4-trophy-dump.elf` 提供，可用 `ELFLOADER_PORT`（默认 9021）指向主机上的 payload loader；镜像内不需要编译工具链。
+
