@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "playvault"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 PORT = int(os.environ.get("PORT", "19120"))
 CONSOLE_ADDR = os.environ.get("CONSOLE", "").strip()
@@ -48,6 +48,7 @@ STORAGE_PROFILES = {
 }
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+BUNDLED_GAME_ASSETS_DIR = Path(__file__).resolve().parent / "bundled_game_assets"
 FRONTEND_DIR = Path(os.environ.get("FRONTEND_DIR", str(Path(__file__).resolve().parent.parent / "frontend")))
 
 DB_PATH = DATA_DIR / "playvault.db"
@@ -67,6 +68,10 @@ DEFAULT_VIDEO_CACHE_LIMIT_MB = int(os.environ.get("VIDEO_CACHE_LIMIT_MB", "10240
 DEFAULT_PREFERRED_LANG = os.environ.get("PREFERRED_LANG", "zh-Hans")
 
 LANG_PRIORITY = ("zh-Hans", "zh-CN", "zh-Hant", "zh-TW", "en-US")
+
+
+def game_asset_dirs(title_id: str, bucket: str) -> tuple[Path, Path]:
+    return (DATA_DIR / "game_assets" / title_id / bucket, BUNDLED_GAME_ASSETS_DIR / title_id / bucket)
 
 
 def ensure_directories() -> None:

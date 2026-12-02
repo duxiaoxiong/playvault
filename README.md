@@ -62,9 +62,9 @@ This folder is an input to PlayVault. FTP sync shows recorded game activity and 
 
 The standard PS5Upload console helper handles library and media sync. To also refresh GTA VI saves automatically with the standard helper, set `SAVE_EXPORT_ENGINE` to your existing PS5Upload HTTP engine, for example `http://192.0.2.20:19113`. With the game closed, choose **Refresh Saves** or let PlayVault check on reconnect, confirmed game exit, or scheduled sync. You can import a file manually without the engine.
 
-### Optional GTA VI images
+### GTA VI images
 
-The progress page and compendium work without an image pack. If you have one, place the `characters`, `weapons`, and `vehicles` folders in `data/game_assets/PPSA38500/`, where `data` is the directory mounted at `/data`. Keep that directory when upgrading.
+PlayVault includes character, weapon, and vehicle images. To override or add images, place them in the `characters`, `weapons`, or `vehicles` folder under `data/game_assets/PPSA38500/`, where `data` is mounted at `/data`.
 
 See [GTA VI save format and data sources](docs/GTA6-SAVE-FORMAT.md) for parser and catalog credits.
 

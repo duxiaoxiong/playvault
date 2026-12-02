@@ -41,6 +41,7 @@ from .config import (
     THUMBS_DIR,
     VIDEOS_DIR,
     ensure_directories,
+    game_asset_dirs,
 )
 from .db import bump_data_rev, db_session, get_settings, init_db, set_setting
 from .media import enforce_video_cache_limit, preview_video_cache_eviction
@@ -973,7 +974,7 @@ _GAME_ASSET_EXT_MIME = {
 
 @app.get("/api/game-assets/{title_id}/{bucket}/{filename}")
 def get_game_asset(title_id: str, bucket: str, filename: str) -> Response:
-    """Serve optional locally-installed game compendium assets from DATA_DIR/game_assets."""
+    """Serve a local override or a bundled compendium image."""
     tid = title_id.strip().upper()
     if not re.match(r"^(PPSA|CUSA)\d{5}$", tid):
         raise HTTPException(400, "invalid title_id")
@@ -985,11 +986,12 @@ def get_game_asset(title_id: str, bucket: str, filename: str) -> Response:
     mime = _GAME_ASSET_EXT_MIME.get(ext)
     if not mime:
         raise HTTPException(404, "unsupported asset type")
-    root = (DATA_DIR / "game_assets" / tid / bucket).resolve()
-    fp = (root / filename).resolve()
-    if not _is_under_dir(fp, root) or not fp.is_file():
-        raise HTTPException(404, "asset not found")
-    return FileResponse(fp, media_type=mime, headers={"Cache-Control": "public, max-age=604800"})
+    for directory in game_asset_dirs(tid, bucket):
+        root = directory.resolve()
+        fp = (root / filename).resolve()
+        if _is_under_dir(fp, root) and fp.is_file():
+            return FileResponse(fp, media_type=mime, headers={"Cache-Control": "public, max-age=604800"})
+    raise HTTPException(404, "asset not found")
 
 
 @app.get("/api/media/{media_id}/thumb")

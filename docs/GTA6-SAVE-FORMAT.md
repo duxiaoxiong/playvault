@@ -10,7 +10,7 @@ from [alfizari/GTA-6-Save-decrypt](https://github.com/alfizari/GTA-6-Save-decryp
 The hash lookup tables include data from
 [NotHGM/gta6-hash-database](https://github.com/NotHGM/gta6-hash-database)
 under [its MIT license](../backend/parsers/gta6save/hashdb/LICENSE-NotHGM).
-The optional local image tool points to
+The included image pack and optional local image tool use art from
 [save-garage](https://github.com/NotHGM/save-garage) and
-[neon-tide](https://github.com/NeonTideVI/neon-tide). Image files are installed
-separately from PlayVault.
+[neon-tide](https://github.com/NeonTideVI/neon-tide). See the
+[image credits](../backend/bundled_game_assets/README.md).

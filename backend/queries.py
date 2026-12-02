@@ -7,7 +7,7 @@ import re
 import time
 from typing import Iterable
 
-from .config import DATA_DIR
+from .config import DATA_DIR, game_asset_dirs
 from .db import db_session
 from .parsers.trophy_level import compute_trophy_level, game_progress_pct
 
@@ -760,29 +760,26 @@ def _slugify_asset(text: str) -> str:
 
 
 def _index_game_assets(title_id: str) -> dict[str, dict[str, str]]:
-    """Index optional local image assets under DATA_DIR/game_assets/<title_id>/{characters,weapons,vehicles}."""
-    base = DATA_DIR / "game_assets" / title_id
+    """Index images with local artwork taking precedence over the bundled copy."""
     out: dict[str, dict[str, str]] = {"characters": {}, "weapons": {}, "vehicles": {}}
-    if not base.is_dir():
-        return out
     allowed = {".webp", ".jpg", ".jpeg", ".png", ".svg"}
     # Prefer webp > png > jpg > svg
     rank = {".webp": 0, ".png": 1, ".jpg": 2, ".jpeg": 3, ".svg": 4}
-    for bucket in out:
-        bdir = base / bucket
-        if not bdir.is_dir():
-            continue
-        files = sorted(
-            (p for p in bdir.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in allowed),
-            key=lambda p: (rank.get(p.suffix.lower(), 9), p.name),
-        )
-        for fp in files:
-            url = f"/api/game-assets/{title_id}/{bucket}/{fp.name}"
-            stem = fp.stem.lower()
-            out[bucket].setdefault(stem, url)
-            norm_stem = re.sub(r"-(192|256|320|512|1200)$", "", stem)
-            out[bucket].setdefault(norm_stem, url)
-            out[bucket].setdefault(_slugify_asset(norm_stem), url)
+    for bucket, index in out.items():
+        for bdir in game_asset_dirs(title_id, bucket):
+            if not bdir.is_dir():
+                continue
+            files = sorted(
+                (p for p in bdir.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in allowed),
+                key=lambda p: (rank.get(p.suffix.lower(), 9), p.name),
+            )
+            for fp in files:
+                url = f"/api/game-assets/{title_id}/{bucket}/{fp.name}"
+                stem = fp.stem.lower()
+                index.setdefault(stem, url)
+                norm_stem = re.sub(r"-(192|256|320|512|1200)$", "", stem)
+                index.setdefault(norm_stem, url)
+                index.setdefault(_slugify_asset(norm_stem), url)
     return out
 
 
