@@ -1,5 +1,8 @@
 # PlayVault
 
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-2b6cb0?style=flat-square&logo=discourse&logoColor=white)](https://linux.do)
+[![Release](https://img.shields.io/github/v/release/duxiaoxiong/playvault?style=flat-square)](https://github.com/duxiaoxiong/playvault/releases)
+
 A sleek, self-hosted personal PlayStation 5 hub — archiving playtime, Sony trophies, HDR JPEG-XR screenshots, and MP4 captures locally, inspired by the PS5 Home Screen glass UI.
 
 **Requirements:** PlayVault runs on a computer or NAS with Docker. Live sync requires a compatible homebrew-enabled PS5 running an FTP server or a compatible AVA1 helper. Stock consoles do not provide either service.
@@ -90,7 +93,7 @@ The standard PS5Upload console helper handles library and media sync. To also re
 
 ### GTA VI images
 
-PlayVault includes character, weapon, and vehicle images. To override or add images, place them in the `characters`, `weapons`, or `vehicles` folder under `data/game_assets/PPSA38500/`, where `data` is mounted at `/data`.
+Official Docker images come pre-bundled with GTA VI character, weapon, vehicle, wildlife, and collectible artwork (and local builds auto-fetch missing assets into `/data/game_assets/PPSA38500/` on startup unless `AUTO_FETCH_GAME_ASSETS=0`). To override or add custom images, place them in `characters`, `weapons`, `vehicles`, `animals`, or `collectibles` under `data/game_assets/PPSA38500/`.
 
 See [GTA VI save format and data sources](docs/GTA6-SAVE-FORMAT.md) for parser and catalog credits.
 
@@ -115,6 +118,7 @@ FTP connection settings can be edited in the Web UI (stored in SQLite `data/play
 | `SYNC_INTERVAL_SEC` | `1800` | Periodic fallback sync cadence (`0` = event/manual only) |
 | `VIDEO_CACHE_LIMIT_MB` | `10240` | LRU video cache cap in MB (`0` = unlimited) |
 | `PORT` | `19120` | HTTP listen port |
+| `AUTO_FETCH_GAME_ASSETS` | `1` | Auto-fetch GTA VI compendium artwork on startup when not bundled (`0` to disable) |
 
 ---
 
@@ -156,3 +160,9 @@ See the [standalone architecture plan (中文)](docs/standalone-architecture.zh-
 [upstream helper verification, licensing & first-time setup guide (中文)](docs/ava1-helper-distribution.zh-CN.md)
 for pinned upstream provenance, SHA-256 digests, GPL-3.0 compliance prerequisites, and first-time
 connection steps.
+
+---
+
+## Community & Acknowledgements / 社区与致谢
+
+- 感谢 [LINUX DO](https://linux.do) 社区的开源氛围与各位佬友的支持与交流（本项目已链接认可 [LINUX DO](https://linux.do) 社区，欢迎前往社区讨论与反馈）。
