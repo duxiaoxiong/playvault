@@ -7,6 +7,7 @@ id	type	label	name	flags
 0bab32ce	convenience	247 - Downtown	convenience_dn_11_sg10842	
 0c2f516b	fleeca	Fleeca - Peacock Bay	bank_ds_22_sg10610	large
 0f8eecb0	payday	Payline Loans 247		
+155acc78	deli	La Madre Cafeteria	deli_sn_44_sg71492	
 1566072a	fleeca	Fleeca - Washington Beach	bank_nb_23_sg10606	large
 16703b0b	convenience	¡Superprecios! Market	convenience_sb_33_sg11200	
 16942e4a	convenience	Xero Food Mart - La Perle	convenience_sn_02_sg10720	
@@ -32,6 +33,7 @@ id	type	label	name	flags
 440c291e	convenience	Quick Picks Mini Mart	convenience_dn_25_sg10870	
 45bb24f9	convenience	247 - Emerald Springs	convenience_lo_orc_02_sg10713	
 4647837b	convenience	LTD Food Mart - Capri	convenience_tw4_14_sg10727	
+4694facc	kiosk	Brodies Snack Bar - Waning Sands	kiosk_nb_lel_02_sg97716	
 47cc4c94	jewelry	Crown Jewels	jewelry_id_23c_sg79859	
 4b7f9792	convenience	RON Stop'N'Snack - Balsero	convenience_id_25_sg10971	
 4ce53748	convenience	Huck's Pump N Go	convenience_fh_shl_01_sg70901	
@@ -49,6 +51,7 @@ id	type	label	name	flags
 65689e79	convenience	XYZ Market	convenience_nm_24_sg11137	
 66766cdb	liquor	Liquor Store		
 66a032cd	jewelry	Marshal's	jewelry_nb_57_sg11089	
+685c3489	ammunation	Pawn & Gun - Port Gellhorn	ammunation_tw10_04b_sg8692	
 69fddb54	convenience	Eager Beaver Express		
 6a9ef610	jewelry	Richardson Jewelry & Diamonds	jewelry_dn_20_sg10855	
 6b1d9c99	convenience	247 - Ocean Beach		
@@ -80,6 +83,7 @@ id	type	label	name	flags
 9b0e2588	otherbank	Gibson Brothers Bank		large
 9b4c698d	convenience	LTD Food Mart - Hamlet	convenience_tw2_05_sg10725	
 9d630954	convenience	Leonida Truck Stop	convenience_tw2_03_sg10724	
+9da91dea	deli	Asian Fusion	deli_tw10_03_sg10597	
 9daaa2f6	lombank	Lombank - Peacock Bay	bank_ds_26_sg10927	small
 a1eac464	shorefront	ShoreFront - Ambrosia	bank_tw3_12_sg10616	small
 a392952e	jewelry	The Siren's Chest	jewelry_ky_24_sg10996	
@@ -98,6 +102,7 @@ b2660dd9	pawn	Florence & Co.
 b349f375	jewelry	ICEGEM Diamonds & Watches	jewelry_dn_21_sg10862	
 b36c8845	convenience	Xero Food Mart - Grassrivers	convenience_ma_mar_04_sg10716	
 b4138891	convenience	Redshaw's General Store		
+b489bb73	ammunation	Vice City Gun & Pawn	ammunation_sn_45_sg11284	
 b57115fe	pawn	Buck's Jewelry & Pawn	pawn_tw10_02c_sg10564	
 ba991f38	convenience	Xero Food Mart - Crosstown	convenience_nm_19_sg10718	
 bc9492c2	jewelry	Plush	jewelry_ds_09_sg10905	

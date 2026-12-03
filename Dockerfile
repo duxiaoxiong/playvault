@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r /app/requiremen
 
 COPY backend /app/backend
 COPY frontend /app/frontend
+COPY scripts/fetch_gta6_assets.py /app/scripts/fetch_gta6_assets.py
 COPY --from=ava1-build /build/target/release/playvault-ava1-probe /usr/local/bin/
 COPY tools/ava1-probe/LICENSE-ava1-MIT /usr/local/share/licenses/playvault/ava1-MIT
 

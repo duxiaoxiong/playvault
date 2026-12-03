@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
+
+log = logging.getLogger("playvault")
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -210,6 +216,39 @@ def _video_media_type(fp: Path) -> str:
     return "video/mp4"
 
 
+def _ensure_gta6_assets_async() -> None:
+    """Auto-populate GTA VI compendium images into /data/game_assets/PPSA38500 when missing."""
+    if os.environ.get("AUTO_FETCH_GAME_ASSETS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    min_expected = {
+        "characters": 50,
+        "weapons": 100,
+        "vehicles": 200,
+        "animals": 50,
+        "collectibles": 8,
+    }
+    missing = False
+    for bucket, minimum in min_expected.items():
+        count = 0
+        for bdir in game_asset_dirs("PPSA38500", bucket):
+            if bdir.is_dir():
+                count = max(count, sum(1 for p in bdir.iterdir() if p.is_file() and not p.name.startswith(".")))
+        if count < minimum:
+            missing = True
+            break
+    if not missing:
+        return
+    script = Path(__file__).resolve().parent.parent / "scripts" / "fetch_gta6_assets.py"
+    if not script.is_file():
+        return
+    dest = DATA_DIR / "game_assets" / "PPSA38500"
+    try:
+        log.info("Auto-fetching GTA VI compendium image assets into %s ...", dest)
+        subprocess.run([sys.executable, str(script), "--out", str(dest)], check=False, timeout=300)
+    except Exception as exc:
+        log.warning("Auto-fetch GTA VI image assets skipped/failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_directories()
@@ -217,6 +256,7 @@ async def lifespan(_: FastAPI):
     stop_event = threading.Event()
     worker = threading.Thread(target=background_loop, args=(stop_event,), daemon=True, name="playvault-sync")
     worker.start()
+    threading.Thread(target=_ensure_gta6_assets_async, daemon=True, name="playvault-assets").start()
     try:
         yield
     finally:
@@ -640,6 +680,18 @@ def get_game_progress(title_id: str, uid: int | None = Query(None)) -> dict:
     return res
 
 
+@app.get("/api/games/{title_id}/wiki")
+def get_game_wiki(title_id: str) -> Response:
+    if title_id != GTA6_TITLE_ID:
+        return JSONResponse({"source": "", "source_url": "", "buckets": {}})
+    from .parsers.gta6save.wiki import load_gta6_wiki
+
+    return JSONResponse(
+        load_gta6_wiki(),
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 def _save_scan_available(cfg: dict) -> bool:
     return bool(save_scan_source(cfg))
 
@@ -1027,7 +1079,7 @@ def delete_media(
     return {"ok": True, "id": media_id, "scope": scope}
 
 
-_GAME_ASSET_BUCKETS = {"characters", "weapons", "vehicles"}
+_GAME_ASSET_BUCKETS = {"characters", "weapons", "vehicles", "animals", "collectibles"}
 _GAME_ASSET_EXT_MIME = {
     ".webp": "image/webp",
     ".jpg": "image/jpeg",

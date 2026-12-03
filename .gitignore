@@ -12,6 +12,7 @@ data/
 docker-compose.local.yaml
 .env
 game_assets/
+backend/bundled_game_assets/
 
 # AVA1 probe artifacts and private pairing state
 tools/ava1-probe/target/

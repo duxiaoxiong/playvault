@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from typing import Iterable
 
 from .config import DATA_DIR, game_asset_dirs
 from .ps4_trophy_setup import resolve_key as resolve_ps4_trophy_key
 from .db import db_session
 from .parsers.trophy_level import compute_trophy_level, game_progress_pct
+from .parsers.gta6save.wiki import load_gta6_wiki
 
 _GRADE_ORDER = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3, "unknown": 4}
 
@@ -768,17 +770,73 @@ def _clean_save_title(title: str) -> str:
     return cleaned or str(title or "").strip()
 
 
+def _ascii_fold(text: str) -> str:
+    s = unicodedata.normalize("NFKD", str(text or "").strip())
+    return s.encode("ascii", "ignore").decode("ascii").lower()
+
+
 def _slugify_asset(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", str(text or "").strip().lower()).strip("-")
+    return re.sub(r"[^a-z0-9]+", "-", _ascii_fold(text)).strip("-")
+
+
+def _slugify_compact(text: str) -> str:
+    s = _ascii_fold(text).replace("'", "").replace("’", "").replace("&", "and")
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+
+
+_ANIMAL_EXACT_ALIASES: dict[str, str] = {
+    "labrador-retriever": "labrador",
+    "dog-labradorretriever": "labrador",
+    "gloriana-dog": "carolina-dog",
+    "dog-carolina": "carolina-dog",
+    "american-flamingo": "flamingo",
+    "double-crested-cormorant": "cormorant",
+    "north-american-white-river-otter": "white-river-otter",
+    "florida-cottonmouth": "leonida-cottonmouth",
+    "permit": "permit-fish",
+    "west-indian-manatee": "manatee",
+}
+
+_ANIMAL_SPECIES_FALLBACKS: tuple[tuple[str, str], ...] = (
+    ("parrotfish", "parrotfish"),
+    ("deer", "deer"),
+    ("gull", "seagull"),
+    ("cat_", "domestic-cat"),
+    ("panther", "florida-panther"),
+    ("fox", "american-red-fox"),
+    ("hammerhead", "hammerhead-shark"),
+    ("raccoon", "raccoon"),
+    ("squirrel", "squirrel"),
+    ("heron", "heron"),
+    ("duck", "duck"),
+    ("spoonbill", "spoonbill"),
+    ("stingray", "stingray"),
+    ("dolphin", "dolphin"),
+    ("eel", "eel"),
+    ("sea-turtle", "sea-turtle"),
+    ("cormorant", "cormorant"),
+    ("pelican", "pelican"),
+    ("pit-bull", "pit-bull"),
+    ("pitbull", "pit-bull"),
+    ("lionfish", "lionfish"),
+    ("shark", "shark"),
+)
 
 
 def _index_game_assets(title_id: str) -> dict[str, dict[str, str]]:
     """Index images with local artwork taking precedence over the bundled copy."""
-    out: dict[str, dict[str, str]] = {"characters": {}, "weapons": {}, "vehicles": {}}
+    out: dict[str, dict[str, str]] = {
+        "characters": {},
+        "weapons": {},
+        "vehicles": {},
+        "animals": {},
+        "collectibles": {},
+    }
     allowed = {".webp", ".jpg", ".jpeg", ".png", ".svg"}
     # Prefer webp > png > jpg > svg
     rank = {".webp": 0, ".png": 1, ".jpg": 2, ".jpeg": 3, ".svg": 4}
     for bucket, index in out.items():
+        first_token_hits: dict[str, list[str]] = {}
         for bdir in game_asset_dirs(title_id, bucket):
             if not bdir.is_dir():
                 continue
@@ -792,8 +850,148 @@ def _index_game_assets(title_id: str) -> dict[str, dict[str, str]]:
                 index.setdefault(stem, url)
                 norm_stem = re.sub(r"-(192|256|320|512|1200)$", "", stem)
                 index.setdefault(norm_stem, url)
-                index.setdefault(_slugify_asset(norm_stem), url)
+                slug = _slugify_asset(norm_stem)
+                index.setdefault(slug, url)
+                index.setdefault(_slugify_compact(norm_stem), url)
+                if bucket == "characters" and "-" in slug:
+                    first = slug.split("-", 1)[0]
+                    if len(first) >= 3:
+                        first_token_hits.setdefault(first, []).append(url)
+        if bucket == "characters":
+            for first, urls in first_token_hits.items():
+                if len(set(urls)) == 1:
+                    index.setdefault(first, urls[0])
+            if "joe-probation-officer" in index:
+                index.setdefault("parole-officer", index["joe-probation-officer"])
     return out
+
+
+def _resolve_weapon_image(w: dict, weps_map: dict[str, str]) -> tuple[str, str]:
+    name = str(w.get("name") or "")
+    akey = str(w.get("asset_key") or str(w.get("id") or "").removeprefix("weaponspec_")).lower()
+    nslug = _slugify_asset(name)
+    cslug = _slugify_compact(name)
+    candidates = [
+        nslug,
+        cslug,
+        cslug.replace("luxe", "lux"),
+        akey,
+        _slugify_asset(akey),
+        re.sub(r"_default$", "", akey),
+    ]
+    if "binoculars" in nslug:
+        candidates.append("binoculars")
+    if "flashlight" in nslug:
+        candidates.append("flashlight")
+    if "bat" in akey and not cslug.startswith("bae-"):
+        candidates.append("bat")
+    for cand in candidates:
+        if cand and cand in weps_map:
+            return weps_map[cand], "exact"
+    # Fallback to base model art for signature/gang variants (marked as representative)
+    parts = [p for p in nslug.split("-") if p]
+    for tail_len in (2, 1):
+        if len(parts) > tail_len:
+            tail = "-".join(parts[-tail_len:])
+            if len(tail) >= 3 and tail in weps_map:
+                return weps_map[tail], "representative"
+    return "", ""
+
+
+def _resolve_animal_image(a: dict, animals_map: dict[str, str]) -> tuple[str, str]:
+    name = str(a.get("name") or "")
+    aid = str(a.get("id") or "").removeprefix("discoverable_name_").lower()
+    nslug = _slugify_asset(name)
+    aslug = _slugify_asset(aid)
+    for cand in (nslug, aslug, _ANIMAL_EXACT_ALIASES.get(nslug, ""), _ANIMAL_EXACT_ALIASES.get(aslug, "")):
+        if cand and cand in animals_map:
+            return animals_map[cand], "exact"
+    haystack = f"{aid} {nslug}"
+    for kw, target in _ANIMAL_SPECIES_FALLBACKS:
+        if kw == "fox" and "foxhound" in haystack:
+            continue
+        if kw == "deer" and "killdeer" in haystack:
+            continue
+        if kw in haystack and target in animals_map:
+            return animals_map[target], "representative"
+    return "", ""
+
+
+def _infer_ref_weapon_category(name: str, summary: str, detail: str) -> str:
+    text = f"{name} {summary} {detail}".lower()
+    if any(k in text for k in ("pistol", "revolver", "handgun", ".38", "k17", "es9", "kalinga", "nipper", "1922", "1992", "morgan", "mediator")):
+        return "pistol"
+    if any(k in text for k in ("smg", "submachine", "micro smg", "w-10", "pd-90", "vf5", "dw-9")):
+        return "smg"
+    if any(k in text for k in ("shotgun", "pump", "moreland", "hobo", "sawed-off", "bullhead")):
+        return "shotgun"
+    if any(k in text for k in ("sniper", "marksman", "sm-69", "tmr")):
+        return "sniper"
+    if any(k in text for k in ("lmg", "machine gun", "rpg", "launcher", "minigun", "m350", "lmg 6")):
+        return "heavy"
+    if any(k in text for k in ("rifle", "carbine", "assault", "kz-59", "556", "vf-g1", "w-22", "akulus", "laird", "fra")):
+        return "rifle"
+    if any(k in text for k in ("knife", "bat", "baton", "knuckles", "machete", "axe", "hammer", "crowbar", "melee", "katana", "bottle")):
+        return "melee"
+    if any(k in text for k in ("grenade", "molotov", "bomb", "mine", "smoke", "flare", "throwable", "c4")):
+        return "throwable"
+    return "other"
+
+
+def _build_reference_weapons(sd: dict, weps_map: dict[str, str]) -> list[dict]:
+    wiki = load_gta6_wiki()
+    w_list = (wiki.get("buckets") or {}).get("weapons") or []
+    if not w_list:
+        return []
+    save_weps = (sd.get("weapons") or []) + (sd.get("weapon_variants") or [])
+    seen_norms: set[str] = set()
+    seen_urls: set[str] = set()
+    for w in save_weps:
+        if not isinstance(w, dict):
+            continue
+        cn = re.sub(r"[^a-z0-9]+", "", _ascii_fold(w.get("name") or ""))
+        if cn:
+            seen_norms.add(cn)
+            seen_norms.add(cn.replace("luxe", "lux"))
+        if w.get("image_url"):
+            seen_urls.add(w["image_url"])
+
+    refs: list[dict] = []
+    for ent in w_list:
+        name = str(ent.get("name") or "").strip()
+        slug = str(ent.get("slug") or "").strip()
+        if not name or not slug:
+            continue
+        cn = re.sub(r"[^a-z0-9]+", "", _ascii_fold(name))
+        if not cn or cn in seen_norms or cn.replace("luxe", "lux") in seen_norms:
+            continue
+        # Skip non-weapon consumables/gear that overlap with tools
+        if slug in ("binoculars", "body-armor"):
+            continue
+        url, kind = _resolve_weapon_image({"name": name, "asset_key": slug, "id": slug}, weps_map)
+        if not url and slug in weps_map:
+            url, kind = weps_map[slug], "exact"
+        # Dedupe if exact image already shown on a save-tracked weapon (e.g. spelling variant)
+        if url and kind == "exact" and url in seen_urls:
+            continue
+        seen_norms.add(cn)
+        if url and kind == "exact":
+            seen_urls.add(url)
+        refs.append(
+            {
+                "id": f"wikiref_{slug}",
+                "slug": slug,
+                "name": name,
+                "category": _infer_ref_weapon_category(name, str(ent.get("summary") or ""), str(ent.get("detail") or "")),
+                "variant": True,
+                "reference_only": True,
+                "discovered": False,
+                "image_url": url,
+                "image_kind": kind,
+            }
+        )
+    refs.sort(key=lambda x: (0 if x.get("image_url") else 1, x["name"]))
+    return refs
 
 
 def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) -> dict | None:
@@ -802,10 +1000,15 @@ def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) 
     chars_map = assets.get("characters") or {}
     weps_map = assets.get("weapons") or {}
     vehs_map = assets.get("vehicles") or {}
-    has_pack = bool(chars_map or weps_map or vehs_map)
+    animals_map = assets.get("animals") or {}
+    cols_map = assets.get("collectibles") or {}
+    has_pack = bool(chars_map or weps_map or vehs_map or animals_map or cols_map)
     sd["has_asset_pack"] = has_pack
     if not has_pack:
         return sd
+
+    if chars_map:
+        sd["character_avatars"] = chars_map
 
     chars = sd.get("characters")
     if isinstance(chars, dict):
@@ -817,21 +1020,19 @@ def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) 
     for w in sd.get("weapons") or []:
         if not isinstance(w, dict):
             continue
-        akey = str(w.get("asset_key") or str(w.get("id") or "").removeprefix("weaponspec_")).lower()
-        name_slug = _slugify_asset(w.get("name") or "")
-        w["image_url"] = (
-            weps_map.get(name_slug)
-            or weps_map.get(akey)
-            or weps_map.get(_slugify_asset(akey))
-            or weps_map.get(re.sub(r"_default$", "", akey))
-            or (weps_map.get("bat") if "bat" in akey else "")
-            or ""
-        )
+        url, kind = _resolve_weapon_image(w, weps_map)
+        w["image_url"] = url
+        if kind:
+            w["image_kind"] = kind
 
     for w in sd.get("weapon_variants") or []:
         if isinstance(w, dict):
-            key = str(w.get("asset_key") or "").lower()
-            w["image_url"] = weps_map.get(key) or weps_map.get(_slugify_asset(key)) or weps_map.get(_slugify_asset(w.get("name"))) or ""
+            url, kind = _resolve_weapon_image(w, weps_map)
+            w["image_url"] = url
+            if kind:
+                w["image_kind"] = kind
+
+    sd["weapon_reference_variants"] = _build_reference_weapons(sd, weps_map)
 
     veh = sd.get("vehicles")
     if isinstance(veh, dict):
@@ -841,6 +1042,28 @@ def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) 
             model = str(v.get("model") or "").lower()
             ckey = str(v.get("compendium_key") or "").lower()
             v["image_url"] = vehs_map.get(model) or vehs_map.get(ckey) or vehs_map.get(_slugify_asset(v.get("name") or "")) or ""
+
+    ani = sd.get("animals")
+    if isinstance(ani, dict) and animals_map:
+        for a in ani.get("items") or []:
+            if not isinstance(a, dict):
+                continue
+            aid_l = str(a.get("id") or "").lower()
+            if "group_deer_" in aid_l and a.get("category") == "aquatic":
+                a["category"] = "mammals"
+            elif "killdeer" in aid_l and a.get("category") == "mammals":
+                a["category"] = "birds"
+            url, kind = _resolve_animal_image(a, animals_map)
+            a["image_url"] = url
+            if kind:
+                a["image_kind"] = kind
+
+    cols = sd.get("collectibles")
+    if isinstance(cols, dict) and cols_map:
+        for c in cols.get("categories") or []:
+            if not isinstance(c, dict):
+                continue
+            c["image_url"] = cols_map.get(_slugify_asset(c.get("category") or "")) or ""
     return sd
 
 
@@ -1013,23 +1236,85 @@ def query_game_progress(title_id: str, uid: int) -> dict | None:
 
     compendium = None
     challenges = None
+    overall_completion_pct = None
     if is_gta6:
-        c_pct, c_ts = _main_stat("EventMainStat2", "177")
-        if c_pct is not None:
-            compendium = {
-                "discovered": int(round((c_pct / 100.0) * _GTA6_COMPENDIUM_TOTAL)),
-                "total": _GTA6_COMPENDIUM_TOTAL,
-                "pct": round(c_pct, 2),
-                "updated_at": c_ts,
-            }
-        ch_pct, ch_ts = _main_stat("EventMainStat4", "179")
-        if ch_pct is not None:
-            challenges = {
-                "completed": int(round((ch_pct / 100.0) * _GTA6_CHALLENGES_TOTAL)),
-                "total": _GTA6_CHALLENGES_TOTAL,
-                "pct": round(ch_pct, 2),
-                "updated_at": ch_ts,
-            }
+        latest_sd = (latest_save or {}).get("save_detail") if isinstance(latest_save, dict) else None
+        latest_ts = int((latest_save or {}).get("saved_at") or 0)
+
+        if isinstance(latest_sd, dict):
+            comp_sum = latest_sd.get("compendium_summary")
+            if isinstance(comp_sum, dict) and comp_sum.get("total"):
+                compendium = {
+                    "discovered": int(comp_sum.get("discovered") or 0),
+                    "total": int(comp_sum.get("total") or 0),
+                    "pct": round(float(comp_sum.get("pct") or 0.0), 1),
+                    "updated_at": latest_ts,
+                    "source": "save",
+                }
+            else:
+                # Backward-compatible roll-up for schema_ver < 5 cached saves
+                weps = latest_sd.get("weapons") or []
+                wvars = latest_sd.get("weapon_variants") or []
+                vehs = latest_sd.get("vehicles") or {}
+                anis = latest_sd.get("animals") or {}
+                c_disc = (
+                    sum(1 for w in weps if isinstance(w, dict) and w.get("discovered"))
+                    + sum(1 for v in wvars if isinstance(v, dict) and v.get("discovered"))
+                    + int(vehs.get("discovered_total") or 0)
+                    + int(anis.get("discovered_total") or 0)
+                )
+                c_tot = (
+                    len(weps)
+                    + len(wvars)
+                    + int(vehs.get("compendium_total") or 0)
+                    + int(anis.get("catalog_total") or len(anis.get("items") or []))
+                )
+                if c_tot > 0:
+                    compendium = {
+                        "discovered": c_disc,
+                        "total": c_tot,
+                        "pct": round((c_disc / c_tot) * 100.0, 1),
+                        "updated_at": latest_ts,
+                        "source": "save",
+                    }
+
+            ch_save = latest_sd.get("challenges")
+            if isinstance(ch_save, dict) and int(ch_save.get("total") or 0) > 0:
+                challenges = {
+                    "completed": int(ch_save.get("completed") or 0),
+                    "total": int(ch_save.get("total") or 0),
+                    "pct": round(float(ch_save.get("pct") or 0.0), 1),
+                    "categories": ch_save.get("categories") or [],
+                    "cheats_unlocked": int(ch_save.get("cheats_unlocked") or 0),
+                    "cheats_total": int(ch_save.get("cheats_total") or 0),
+                    "updated_at": latest_ts,
+                    "source": "save",
+                }
+
+            comp_info = latest_sd.get("completion")
+            if isinstance(comp_info, dict) and comp_info.get("overall_pct") is not None:
+                overall_completion_pct = round(float(comp_info["overall_pct"]), 2)
+
+        if compendium is None:
+            c_pct, c_ts = _main_stat("EventMainStat2", "177")
+            if c_pct is not None:
+                compendium = {
+                    "discovered": int(round((c_pct / 100.0) * _GTA6_COMPENDIUM_TOTAL)),
+                    "total": _GTA6_COMPENDIUM_TOTAL,
+                    "pct": round(c_pct, 2),
+                    "updated_at": c_ts,
+                    "source": "uds",
+                }
+        if challenges is None:
+            ch_pct, ch_ts = _main_stat("EventMainStat4", "179")
+            if ch_pct is not None:
+                challenges = {
+                    "completed": int(round((ch_pct / 100.0) * _GTA6_CHALLENGES_TOTAL)),
+                    "total": _GTA6_CHALLENGES_TOTAL,
+                    "pct": round(ch_pct, 2),
+                    "updated_at": ch_ts,
+                    "source": "uds",
+                }
 
     # Smart default ordering: in-progress (closest to done first) -> done (recent first) -> locked
     _status_rank = {"active": 0, "done": 1, "locked": 2}
@@ -1089,6 +1374,7 @@ def query_game_progress(title_id: str, uid: int) -> dict | None:
         "game": game,
         "overview": {
             "story_pct": round(story_pct, 2) if story_pct is not None else None,
+            "overall_completion_pct": overall_completion_pct,
             "story_updated_at": story_ts,
             "compendium": compendium,
             "challenges": challenges,

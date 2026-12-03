@@ -250,6 +250,8 @@ export const api = {
   getGames: (opts = {}) => request(withUid("/api/games", opts.uid), opts),
   getGameProgress: (titleId, opts = {}) =>
     request(withUid(`/api/games/${encodeURIComponent(titleId)}/progress`, opts.uid), opts),
+  getGameWiki: (titleId, opts = {}) =>
+    request(`/api/games/${encodeURIComponent(titleId)}/wiki`, opts),
   scanGameSaves: (titleId, opts = {}) =>
     request(withUid(`/api/games/${encodeURIComponent(titleId)}/saves/scan`, opts.uid), {
       method: "POST",

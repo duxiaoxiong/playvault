@@ -10,6 +10,15 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from .cheats_catalog import (
+    CHALLENGE_ITEMS,
+    CHALLENGE_SETS,
+    CHEAT_CATALOG,
+    CHEAT_CHALLENGE_SET_HASH,
+    KNOWN_CHALLENGES,
+    STORY_CHEATS_MARKER_HASH,
+    UNLOCK_LIST_SECTIONS,
+)
 from .container import AsavError, DecodedSave, decode
 from .hashdb import HashDb, get_default_hashdb, joaat_hex, normalize_hash
 from .report import CODE_BLOCK_KEY, SCRIPT_BLOCK_KEY, _block_bodies
@@ -17,7 +26,24 @@ from .report import CODE_BLOCK_KEY, SCRIPT_BLOCK_KEY, _block_bodies
 # Known stat item hash for total vehicle compendium discovered counter in GTA VI
 _VEHICLE_DISCOVERED_TOTAL_HASH = "74b31be3"
 _ANIMAL_DISCOVERED_TOTAL_HASH = "4fa68fa3"
-GTA6_SAVE_SCHEMA_VER = 4
+_GTA6_FOG_REGIONS_TOTAL = 889
+GTA6_SAVE_SCHEMA_VER = 8
+
+# Confirmed totalprogressmade qualifier hashes (section 0635cbd9, scope story000)
+_PROGRESS_BREAKDOWN_KEYS = (
+    ("ae6e9c22", "story"),
+    ("7fdaf325", "vehicles"),
+    ("7f85cc27", "weapons"),
+    ("e759c3f0", "animals"),
+    ("a1a4b648", "challenges"),
+    ("336165a1", "gangs"),
+    ("0a1a8fe7", "stunts"),
+    ("e07dddc2", "meditations"),
+    ("a224761e", "magazines"),
+    ("45d2d4c4", "fenced_vehicles"),
+    ("986f9d9b", "fenced_drugs"),
+    ("e92206e3", "arcade"),
+)
 
 # Friendly fallback labels for weapons whose items.tsv row has no game_label yet
 _WEAPON_FALLBACK_NAMES = {
@@ -32,7 +58,7 @@ _SKIP_WEAPONS = {"weaponspec_unarmed_default"}
 
 _ANIMAL_PET_PREFIXES = {"cat", "dog", "hamster", "guineapig", "ferret", "goldfish"}
 _ANIMAL_FISH_AQUATIC_PREFIXES = {
-    "shark", "bass", "eel", "grouper", "group", "barracuda", "bluegill", "catfish", "gar",
+    "shark", "bass", "eel", "grouper", "barracuda", "bluegill", "catfish", "gar",
     "mahi", "marlin", "perch", "pike", "pompano", "redfish", "sailfish", "snapper", "snook",
     "sturgeon", "tarpon", "tilapia", "trout", "tuna", "wahoo", "walleye", "carp", "crappie",
     "flounder", "drum", "mullet", "sheepshead", "cobia", "amberjack", "mackerel", "bonefish",
@@ -47,7 +73,7 @@ _ANIMAL_REPTILE_PREFIXES = {
 _ANIMAL_BIRD_PREFIXES = {
     "anhinga", "bird", "bluejay", "cardinal", "chicken", "cormorant", "crane", "crow", "dove",
     "duck", "eagle", "egret", "falcon", "finch", "flamingo", "goose", "grackle", "gull",
-    "hawk", "heron", "hummingbird", "ibis", "jay", "kingfisher", "kite", "loon", "macaw",
+    "hawk", "heron", "hummingbird", "ibis", "jay", "killdeer", "kingfisher", "kite", "loon", "macaw",
     "mockingbird", "oriole", "osprey", "owl", "parakeet", "parrot", "pelican", "pigeon",
     "plover", "quail", "raven", "robin", "rooster", "sandpiper", "seagull", "sparrow",
     "spoonbill", "starling", "stork", "swallow", "swan", "tern", "thrush", "toucan", "turkey",
@@ -56,7 +82,7 @@ _ANIMAL_BIRD_PREFIXES = {
 
 
 def _infer_animal_category(slug: str) -> str:
-    body = slug.lower().removeprefix("discoverable_name_")
+    body = slug.lower().removeprefix("discoverable_name_").removeprefix("group_")
     first = body.split("_", 1)[0]
     if first in _ANIMAL_PET_PREFIXES:
         return "pets"
@@ -164,7 +190,8 @@ def _read_collectible_catalog(block: dict, db: HashDb, cards_collected: int | No
         for i, key in enumerate(keys):
             h = normalize_hash(key)
             if h and h != "00000000":
-                found = (i < len(flags) and flags[i] == 5) or any(
+                # stateFlags: 5 = found, 7 = returned (e.g. Kenton treasures)
+                found = (i < len(flags) and flags[i] in (5, 7)) or any(
                     i < len(values) and values[i] > 0 for values in counts
                 )
                 by_hash[h] = by_hash.get(h, False) or found
@@ -189,7 +216,15 @@ def _read_collectible_catalog(block: dict, db: HashDb, cards_collected: int | No
     if cards_collected is not None:
         categories.append({"category": "collectible cards", "found": cards_collected, "total": None})
     categories.sort(key=lambda item: (-item["found"], item["category"]))
-    return {"found_count": sum(by_hash.values()), "total_count": len(by_hash), "categories": categories}
+    mapped_found = sum(int(c["found"] or 0) for c in categories)
+    mapped_total = sum(int(c["total"]) for c in categories if c["total"] is not None)
+    return {
+        "found_count": mapped_found,
+        "total_count": mapped_total,
+        "raw_found_count": sum(by_hash.values()),
+        "raw_total_count": len(by_hash),
+        "categories": categories,
+    }
 
 
 def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | None = None) -> dict:
@@ -301,11 +336,13 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         jason_owned_hashes, lucia_owned_hashes = owned_by_char[1], owned_by_char[0]
 
     # 3b. Compendium DiscoverableMemoryData (0xdbf71c51):
-    # Type 1 = Animals/Wildlife, Type 3 = Vehicles, Type 5 = Weapons
+    # Type 0 = People met, Type 1 = Animals/Wildlife, Type 3 = Vehicles, Type 5 = Weapons, Type 6 = Equipment
     dmd_blk = first_code("dbf71c51")
+    discovered_people_hashes: set[str] = set()
     discovered_animal_hashes: set[str] = set()
     discovered_vehicle_hashes: set[str] = set()
     discovered_weapon_hashes: set[str] = set()
+    discovered_equipment_hashes: set[str] = set()
     for bucket_entry in dmd_blk.get("DiscoverableMemoryData") or []:
         if not isinstance(bucket_entry, dict):
             continue
@@ -319,12 +356,16 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
             hh = normalize_hash(raw_h)
             if not hh:
                 continue
-            if dtype == 1:
+            if dtype == 0:
+                discovered_people_hashes.add(hh)
+            elif dtype == 1:
                 discovered_animal_hashes.add(hh)
             elif dtype == 3:
                 discovered_vehicle_hashes.add(hh)
             elif dtype == 5:
                 discovered_weapon_hashes.add(hh)
+            elif dtype == 6:
+                discovered_equipment_hashes.add(hh)
 
     # 4. Weapons breakdown (full catalog: owned/discovered + unowned)
     wep_stats: dict[str, dict[str, Any]] = defaultdict(dict)
@@ -639,7 +680,7 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
     bank_ledger.sort(key=lambda x: -x["entry_id"])
     bank_ledger = bank_ledger[:20]
 
-    # 11. World & Career Highlights
+    # 11. World, Challenges, Completion & Career Highlights
     fow_blk = first_code("6ac593ca")
     fow_regions = 0
     for v in fow_blk.values():
@@ -647,8 +688,13 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
             fow_regions = len(v)
             break
 
-    photos_blk = first_code("996ec08e")
-    photos_count = len(photos_blk.get("photoIds") or []) if isinstance(photos_blk.get("photoIds"), list) else 0
+    # Real user-taken photos live in ScriptUGCPhotos (0xe239d1ec), not the fixed 128-slot Photos.photoIds array
+    ugc_photos_blk = first_script("e239d1ec")
+    ugc_photo_entries = ugc_photos_blk.get("UGCPhotoSaveData") if isinstance(ugc_photos_blk.get("UGCPhotoSaveData"), list) else []
+    photos_count = sum(
+        1 for entry in ugc_photo_entries
+        if isinstance(entry, dict) and int(entry.get("PhotoId") or 0) != 0
+    )
 
     disc_blk = first_code("940e954d")
     discoveries_count = len(disc_blk.get("Discovered") or []) if isinstance(disc_blk.get("Discovered"), list) else 0
@@ -660,6 +706,154 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         if isinstance(v, list):
             robberies_count = len(v)
             break
+
+    # 11b. People & Equipment discovered (DMD type 0 & type 6)
+    def _resolve_dmd_names(hashes: set[str], tables: tuple[str, ...]) -> list[str]:
+        names: list[str] = []
+        for hh in sorted(hashes):
+            label = ""
+            for tbl in tables:
+                ent = db.entry(tbl, hh)
+                if ent and ent.display_name:
+                    label = ent.display_name
+                    break
+            if label:
+                names.append(label)
+        return sorted(set(names))
+
+    people_names = _resolve_dmd_names(discovered_people_hashes, ("text_ids", "stat_owners", "items"))
+    equipment_names = _resolve_dmd_names(discovered_equipment_hashes, ("text_ids", "items"))
+
+    # 11c. 8-category menu challenges (80) + 62 story cheats from Challenges (0x3000010d) & UnlockLists
+    ch_blk = first_code("3000010d")
+    ch_sets_by_hash: dict[str, list[dict]] = {}
+    for s_ent in ch_blk.get("savedChallengeSets") or []:
+        if not isinstance(s_ent, dict):
+            continue
+        sh = _extract_hash_value(s_ent.get("challengeSetId"))
+        sc = s_ent.get("savedChallenges")
+        if sh and isinstance(sc, list):
+            ch_sets_by_hash[sh] = sc
+
+    challenge_cats: list[dict] = []
+    ch_done_total = 0
+    ch_total = 0
+    for cfg in CHALLENGE_SETS:
+        sc = ch_sets_by_hash.get(cfg["hash"], [])
+        cat_items: list[dict] = []
+        cat_done = 0
+        slot_defs = CHALLENGE_ITEMS.get(cfg["id"], ())
+        for idx, item in enumerate(sc, 1):
+            if not isinstance(item, dict):
+                continue
+            cid = _extract_hash_value(item.get("challengeId")) or ""
+            done = bool(item.get("isComplete"))
+            if done:
+                cat_done += 1
+            known = KNOWN_CHALLENGES.get(cid) or (slot_defs[idx - 1] if idx - 1 < len(slot_defs) else None)
+            cat_items.append(
+                {
+                    "slot": idx,
+                    "done": done,
+                    "title": known[0] if known else "",
+                    "detail": known[1] if known else "",
+                    "title_zh": known[2] if known else "",
+                    "detail_zh": known[3] if known else "",
+                }
+            )
+        cat_total = len(cat_items)
+        ch_done_total += cat_done
+        ch_total += cat_total
+        challenge_cats.append(
+            {
+                "id": cfg["id"],
+                "completed": cat_done,
+                "total": cat_total,
+                "reward_5": cfg["reward_5"],
+                "reward_10": cfg["reward_10"],
+                "items": cat_items,
+            }
+        )
+
+    # Cross-check 62 cheats across challenge tracker set (d6d53427) and unlock bit arrays
+    cheat_tracker_done: dict[str, bool] = {}
+    for item in ch_sets_by_hash.get(CHEAT_CHALLENGE_SET_HASH, []):
+        if isinstance(item, dict):
+            tid = _extract_hash_value(item.get("challengeId"))
+            if tid:
+                cheat_tracker_done[tid] = bool(item.get("isComplete"))
+
+    unlock_states: dict[str, int] = {}
+    for sec_h in UNLOCK_LIST_SECTIONS:
+        ublk = first_code(sec_h)
+        u_ids = (ublk.get("UnlockItemHashArray") or {}).get("$data", [])
+        u_st = (ublk.get("UnlockItemPackedDataArray") or {}).get("$data", [])
+        for i in range(min(len(u_ids), len(u_st))):
+            uh = normalize_hash(u_ids[i])
+            if uh:
+                unlock_states[uh] = int(u_st[i] or 0)
+
+    story_cheats_enabled = bool(unlock_states.get(STORY_CHEATS_MARKER_HASH, 0) & 2)
+    cheats_list: list[dict] = []
+    for name_en, name_zh, u_hash, t_hash, cat, buttons, eff_en, eff_zh, unl_en, unl_zh in CHEAT_CATALOG:
+        is_unlocked = bool(cheat_tracker_done.get(t_hash)) or bool(unlock_states.get(u_hash, 0) & 2)
+        cheats_list.append(
+            {
+                "name": name_en,
+                "name_zh": name_zh,
+                "category": cat,
+                "effect": eff_en,
+                "effect_zh": eff_zh,
+                "unlock": unl_en,
+                "unlock_zh": unl_zh,
+                "buttons": list(buttons),
+                "unlocked": is_unlocked,
+            }
+        )
+    cheats_unlocked = sum(1 for c in cheats_list if c["unlocked"])
+    challenges_save = {
+        "completed": ch_done_total,
+        "total": ch_total,
+        "pct": round((ch_done_total / ch_total) * 100.0, 1) if ch_total > 0 else 0.0,
+        "categories": challenge_cats,
+        "story_cheats_enabled": story_cheats_enabled,
+        "cheats_unlocked": cheats_unlocked,
+        "cheats_total": len(cheats_list),
+        "cheats": cheats_list,
+    }
+
+    # 11d. Official 100% completion & breakdown from totalprogressmade (0635cbd9)
+    tpm_by_item: dict[str, float] = {}
+    for ih, _sh, sn, val in stats_by_base.get("totalprogressmade", ()):
+        if sn == "story000" and isinstance(val, (int, float)):
+            tpm_by_item[ih] = round(float(val), 2)
+    overall_completion_pct = tpm_by_item.get("")
+    completion_breakdown = {
+        key: tpm_by_item[qh]
+        for qh, key in _PROGRESS_BREAKDOWN_KEYS
+        if qh in tpm_by_item
+    }
+    completion = {
+        "overall_pct": overall_completion_pct,
+        "breakdown": completion_breakdown,
+    }
+
+    # 11e. Accurate save-based compendium roll-up (avoids corrupted UDS EventMainStat2)
+    wep_disc = sum(1 for w in weapons if w["discovered"])
+    var_disc = sum(1 for v in weapon_variants if v["discovered"])
+    comp_disc = wep_disc + var_disc + vehicles["discovered_total"] + animals["discovered_total"]
+    comp_tot = len(weapons) + len(weapon_variants) + vehicles["compendium_total"] + animals["catalog_total"]
+    compendium_summary = {
+        "discovered": comp_disc,
+        "total": comp_tot,
+        "pct": round((comp_disc / comp_tot) * 100.0, 1) if comp_tot > 0 else 0.0,
+        "weapons": {"discovered": wep_disc, "total": len(weapons)},
+        "weapon_variants": {"discovered": var_disc, "total": len(weapon_variants)},
+        "vehicles": {"discovered": vehicles["discovered_total"], "total": vehicles["compendium_total"]},
+        "animals": {"discovered": animals["discovered_total"], "total": animals["catalog_total"]},
+        "people": {"discovered": len(discovered_people_hashes), "names": people_names},
+        "equipment": {"discovered": len(discovered_equipment_hashes), "names": equipment_names},
+    }
 
     total_kills = int(general_stat("kills", "story000", 0) or 0)
     total_hs = int(general_stat("headshots", "story000", 0) or 0)
@@ -681,6 +875,8 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         "busted": int(general_stat("busted", "story000", 0) or 0),
         "robberies_count": robberies_count,
         "fog_regions": fow_regions,
+        "fog_regions_total": _GTA6_FOG_REGIONS_TOTAL,
+        "fog_pct": round((fow_regions / _GTA6_FOG_REGIONS_TOTAL) * 100.0, 1) if fow_regions > 0 else 0.0,
         "photos_count": photos_count,
         "discoveries_count": discoveries_count,
         "collectibles_found": collectibles["found_count"],
@@ -693,6 +889,9 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         "game_clock": game_clock,
         "characters": characters,
         "career": career,
+        "completion": completion,
+        "compendium_summary": compendium_summary,
+        "challenges": challenges_save,
         "weapons": weapons,
         "weapon_variants": weapon_variants,
         "vehicles": vehicles,

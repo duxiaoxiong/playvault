@@ -278,6 +278,10 @@ async function switchTab(tab, opts = {}, { historyMode = "push", restoreScroll =
   currentTab = tab;
   document.body.dataset.view = tab;
   document.body.classList.toggle("is-progress-view", tab === "progress");
+  if (tab !== "progress") {
+    document.body.classList.remove("is-gta6-theme", "pv-sub-hidden");
+    delete document.body.dataset.gta6Tone;
+  }
   document.body.classList.toggle("is-editorial-view", tab === "progress" || tab === "trophies" || tab === "media");
   updateNavIndicators();
 

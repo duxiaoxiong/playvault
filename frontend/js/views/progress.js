@@ -2,7 +2,7 @@
 
 import { api } from "../api.js";
 import { trophyGradeSvg, uiIcons } from "../icons.js";
-import { t } from "../i18n.js";
+import { getResolvedLang, t } from "../i18n.js";
 import { pushOverlay, removeOverlay } from "../overlay.js";
 import { esc, formatDateTime, formatDuration, formatPlaytime, formatRelativeTime, showToast } from "../utils.js";
 
@@ -11,11 +11,35 @@ const CAT_ICON = {
   world: () => uiIcons.mapPin,
   economy: () => uiIcons.dollar,
   activities: () => uiIcons.bolt,
-  progress: () => uiIcons.compass,
+  progress: () => uiIcons.progress,
 };
 
-const VALID_TABS = new Set(["overview", "weapons", "vehicles", "wildlife", "missions", "goals"]);
+const VALID_TABS = new Set(["overview", "compendium", "tasks", "cheats"]);
 const SPOILER_STORAGE_PREFIX = "playvault_spoiler_shield_";
+const GTA6_TONE_KEY = "playvault_gta6_tone";
+
+function loadGta6Tone() {
+  try {
+    return localStorage.getItem(GTA6_TONE_KEY) === "daylight" ? "daylight" : "dusk";
+  } catch {
+    return "dusk";
+  }
+}
+
+function saveGta6Tone(tone) {
+  try {
+    localStorage.setItem(GTA6_TONE_KEY, tone);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+const SUN_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
+const MOON_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+
+function isZh() {
+  return String(getResolvedLang() || "").toLowerCase().startsWith("zh");
+}
 
 function fmtVal(val, unit = "") {
   const n = Number(val || 0);
@@ -56,7 +80,10 @@ function fmtGameClock(clk) {
 function vehPageLabel(page) {
   const key = `progress.veh_page_${page}`;
   const tr = t(key);
-  return tr === key ? page : tr;
+  if (tr !== key) return tr;
+  const clsKey = `progress.veh_class_${page}`;
+  const clsTr = t(clsKey);
+  return clsTr === clsKey ? page : clsTr;
 }
 
 function colCatLabel(cat) {
@@ -131,6 +158,138 @@ export function createProgressView({
   let containerEl = null;
   let currentTitleId = "";
   let progressData = null;
+  let wikiBundle = null;
+  let wikiIndex = null;
+  let wikiTitleId = null;
+
+  function _wikiNorm(s) {
+    return String(s || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  }
+
+  function buildWikiIndex(bundle) {
+    const idx = {};
+    const buckets = bundle?.buckets || {};
+    for (const [bname, list] of Object.entries(buckets)) {
+      const exact = new Map();
+      const firstWord = new Map();
+      const firstWordCounts = new Map();
+      for (const ent of list || []) {
+        const nk = _wikiNorm(ent.name);
+        if (!nk) continue;
+        exact.set(nk, ent);
+        if (ent.slug) exact.set(_wikiNorm(ent.slug), ent);
+        const fw = nk.split(" ")[0];
+        if (fw && fw.length >= 3) {
+          firstWordCounts.set(fw, (firstWordCounts.get(fw) || 0) + 1);
+          firstWord.set(fw, ent);
+        }
+      }
+      idx[bname] = { exact, firstWord, firstWordCounts, list: list || [] };
+    }
+    return idx;
+  }
+
+  const CHAR_ALIASES = {
+    "parole officer": "joe",
+    ricky: "ricardo ricky",
+    "dre quan": "dre quan priest",
+    drequan: "dre quan priest",
+  };
+
+  function lookupWiki(bucket, name) {
+    if (!wikiIndex || !wikiIndex[bucket] || !name) return null;
+    const b = wikiIndex[bucket];
+    const nk = _wikiNorm(name);
+    if (!nk) return null;
+    if (b.exact.has(nk)) return b.exact.get(nk);
+    if (bucket === "characters" && CHAR_ALIASES[nk]) {
+      const ak = CHAR_ALIASES[nk];
+      if (b.exact.has(ak)) return b.exact.get(ak);
+    }
+    // For characters, allow unique first-name match (e.g. "Brian" -> "Brian Heder", never ambiguous)
+    if (bucket === "characters" && !nk.includes(" ") && b.firstWordCounts.get(nk) === 1) {
+      return b.firstWord.get(nk);
+    }
+    return null;
+  }
+
+  function renderWikiBlockHtml(entry, showEn = false) {
+    if (!entry) return "";
+    const zh = isZh();
+    const hasZh = Boolean(entry.summary_zh);
+    const useZh = zh && hasZh && !showEn;
+    const summaryText = useZh ? entry.summary_zh : entry.summary;
+    const detailText = !useZh && entry.detail ? entry.detail : "";
+    const facts = Array.isArray(entry.facts) ? entry.facts : [];
+    return `
+      <div class="dossier-block pv-wiki-block" id="pv-wiki-block">
+        <div class="pv-wiki-head">
+          <div class="dossier-block-title" style="margin-bottom:0">${esc(t("progress.wiki_title"))}</div>
+          ${
+            zh && hasZh
+              ? `<button type="button" class="pv-wiki-lang-btn" id="btn-pv-wiki-lang">${esc(t(showEn ? "progress.wiki_show_zh" : "progress.wiki_show_en"))}</button>`
+              : !hasZh && zh
+                ? `<span class="pv-wiki-lang-tag">${esc(t("progress.wiki_en_only"))}</span>`
+                : ""
+          }
+        </div>
+        <p class="pv-wiki-summary">${esc(summaryText)}</p>
+        ${detailText ? `<p class="pv-wiki-detail">${esc(detailText)}</p>` : ""}
+        ${
+          facts.length
+            ? `<dl class="dossier-kv-list" style="margin-top:8px">
+                 ${facts
+                   .map(
+                     (f) => `
+                     <div class="dossier-kv-row">
+                       <dt>${esc(f.k)}</dt>
+                       <dd>${esc(f.v)}</dd>
+                     </div>`
+                   )
+                   .join("")}
+               </dl>`
+            : ""
+        }
+        <div class="pv-wiki-foot">${esc(t("progress.wiki_source_note"))}</div>
+      </div>`;
+  }
+
+  function bindWikiToggle(rootEl, entry) {
+    if (!rootEl || !entry || !entry.summary_zh) return;
+    let showEn = false;
+    const wire = () => {
+      rootEl.querySelector("#btn-pv-wiki-lang")?.addEventListener("click", () => {
+        showEn = !showEn;
+        const blk = rootEl.querySelector("#pv-wiki-block");
+        if (blk) {
+          blk.outerHTML = renderWikiBlockHtml(entry, showEn);
+          wire();
+        }
+      });
+    };
+    wire();
+  }
+
+  async function ensureWikiLoaded(titleId) {
+    if (!titleId || wikiTitleId === titleId) return;
+    wikiTitleId = titleId;
+    try {
+      const data = await api.getGameWiki(titleId);
+      if (wikiTitleId !== titleId) return;
+      wikiBundle = data;
+      wikiIndex = buildWikiIndex(data);
+      if (effectiveTab() === "compendium" && compendiumSub === "people") {
+        renderTabSection();
+      }
+    } catch {
+      // Wiki is optional enhancement; ignore load failure
+    }
+  }
   let activeTab = "overview";
 
   // Per-tab persistent filter state
@@ -150,6 +309,13 @@ export function createProgressView({
   let gangFilter = "raided"; // raided | unraided | all
   let gangExpanded = false;
   let missionQuery = "";
+  let compendiumSub = "weapons"; // weapons | vehicles | animals | collectibles | people
+  let tasksSub = "missions"; // missions | goals
+  let cheatsHubSub = "challenges"; // challenges | cheats
+  let challengeStatusFilter = "all"; // all | todo | done
+  let cheatCat = "all"; // all | player | vehicles | world | filters
+  let cheatOnlyUnlocked = false;
+  let cheatQuery = "";
   let ledgerExpanded = false;
 
   // UI chrome state
@@ -179,8 +345,39 @@ export function createProgressView({
   }
 
   function effectiveTab() {
-    if (!hasDecodedSave()) return "goals";
+    if (!hasDecodedSave()) return "tasks";
     return VALID_TABS.has(activeTab) ? activeTab : "overview";
+  }
+
+  function activeFilterScope() {
+    const tab = effectiveTab();
+    if (tab === "compendium") {
+      if (compendiumSub === "weapons") return "weapons";
+      if (compendiumSub === "vehicles") return "vehicles";
+      if (compendiumSub === "animals") return "wildlife";
+      return compendiumSub;
+    }
+    if (tab === "tasks") return tasksSub;
+    return tab;
+  }
+
+  function applyLegacyTab(rawTab) {
+    if (!rawTab) return;
+    if (VALID_TABS.has(rawTab)) {
+      activeTab = rawTab;
+    } else if (rawTab === "weapons" || rawTab === "vehicles") {
+      activeTab = "compendium";
+      compendiumSub = rawTab;
+    } else if (rawTab === "wildlife") {
+      activeTab = "compendium";
+      compendiumSub = "animals";
+    } else if (rawTab === "missions" || rawTab === "goals") {
+      activeTab = "tasks";
+      tasksSub = rawTab;
+    } else if (rawTab === "challenges") {
+      activeTab = "cheats";
+      cheatsHubSub = "challenges";
+    }
   }
 
   function getRouteFragment() {
@@ -211,7 +408,73 @@ export function createProgressView({
     containerEl?.querySelector("#btn-pv-more")?.setAttribute("aria-expanded", "false");
   }
 
+  let activeDossierNav = null;
+  let desktopKeysBound = false;
+
+  function makeDossierNav(list, idx, openItem) {
+    if (!Array.isArray(list) || list.length <= 1 || idx < 0) return null;
+    return {
+      prev: idx > 0 ? () => openItem(list[idx - 1], idx - 1) : null,
+      next: idx < list.length - 1 ? () => openItem(list[idx + 1], idx + 1) : null,
+    };
+  }
+
+  function renderDossierHeadActions(nav) {
+    const zh = isZh();
+    const prevLbl = zh ? "上一个 (←)" : "Previous (←)";
+    const nextLbl = zh ? "下一个 (→)" : "Next (→)";
+    return `<div class="dossier-head-actions">
+      ${
+        nav
+          ? `<button type="button" class="dossier-nav-btn" id="btn-dossier-prev" ${nav.prev ? "" : "disabled"} aria-label="${esc(prevLbl)}" title="${esc(prevLbl)}">‹</button>
+             <button type="button" class="dossier-nav-btn" id="btn-dossier-next" ${nav.next ? "" : "disabled"} aria-label="${esc(nextLbl)}" title="${esc(nextLbl)}">›</button>`
+          : ""
+      }
+      <button type="button" class="icon-btn" id="btn-dossier-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+    </div>`;
+  }
+
+  function bindDossierNav(root, nav) {
+    activeDossierNav = nav || null;
+    if (!nav || !root) return;
+    root.querySelector("#btn-dossier-prev")?.addEventListener("click", () => nav.prev?.());
+    root.querySelector("#btn-dossier-next")?.addEventListener("click", () => nav.next?.());
+  }
+
+  function ensureDesktopKeysBound() {
+    if (desktopKeysBound) return;
+    desktopKeysBound = true;
+    document.addEventListener("keydown", (e) => {
+      if (!document.body.classList.contains("is-progress-view")) return;
+      const tag = (e.target?.tagName || "").toLowerCase();
+      const editing = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
+      if (activeDossierNav && !editing) {
+        if (e.key === "ArrowLeft" && activeDossierNav.prev) {
+          e.preventDefault();
+          activeDossierNav.prev();
+          return;
+        }
+        if (e.key === "ArrowRight" && activeDossierNav.next) {
+          e.preventDefault();
+          activeDossierNav.next();
+          return;
+        }
+      }
+      if (e.key === "/" && !editing && !activeDossierNav && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const input = containerEl?.querySelector(
+          "#pv-weapon-search, #pv-veh-search, #pv-animal-search, #pv-mission-search, #pv-search-input, #pv-cheat-search"
+        );
+        if (input && input.offsetParent !== null) {
+          e.preventDefault();
+          input.focus();
+          input.select?.();
+        }
+      }
+    });
+  }
+
   function closeOverlayDrawer() {
+    activeDossierNav = null;
     removeOverlay("progress-dossier");
     removeOverlay("progress-filter");
     const root = document.getElementById("drawer-root");
@@ -381,13 +644,13 @@ export function createProgressView({
     });
   }
 
-  function openWeaponDossier(w, forceReveal = false) {
+  function openWeaponDossier(w, forceReveal = false, nav = null) {
     const root = document.getElementById("drawer-root");
     if (!root || !w || !progressData) return;
     closeMoreMenu();
     const isDiscovered = Boolean(w.discovered);
     if (spoilerShield && !isDiscovered && !forceReveal) {
-      renderSpoilerLockedDrawer(t(`progress.wep_${w.category}`), () => openWeaponDossier(w, true));
+      renderSpoilerLockedDrawer(t(`progress.wep_${w.category}`), () => openWeaponDossier(w, true, nav));
       return;
     }
 
@@ -412,19 +675,24 @@ export function createProgressView({
               <span class="dossier-eyebrow">${esc(t(w.variant ? "progress.wep_variants" : `progress.wep_${w.category}`))}</span>
               <h2 class="drawer-title">${esc(w.name)}</h2>
             </div>
-            <button type="button" class="icon-btn" id="btn-dossier-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+            ${renderDossierHeadActions(nav)}
           </div>
           <div class="drawer-body dossier-body">
             ${
               w.image_url
                 ? `<div class="dossier-art-stage weapon">
                      <img src="${esc(w.image_url)}" alt="${esc(w.name)}" decoding="async" />
+                     ${w.image_kind === "representative" ? `<span class="pv-img-rep-badge">${esc(isZh() ? "基础款示意" : "Base model")}</span>` : ""}
                    </div>`
                 : ""
             }
             <div class="dossier-meta-line">
-              <span class="pv-state-text ${isDiscovered ? "done" : "locked"}">${esc(
-                t(isDiscovered ? "progress.wep_filter_owned" : "progress.wep_unowned_tag")
+              <span class="pv-state-text ${w.reference_only ? "locked" : isDiscovered ? "done" : "locked"}">${esc(
+                w.reference_only
+                  ? isZh()
+                    ? "仅图鉴参考 · 暂不支持存档核验"
+                    : "Community reference · Not save-tracked"
+                  : t(isDiscovered ? "progress.wep_filter_owned" : "progress.wep_unowned_tag")
               )}</span>
               ${
                 owners.length
@@ -452,6 +720,7 @@ export function createProgressView({
                    </div>`
                 : ""
             }
+            ${renderWikiBlockHtml(lookupWiki("weapons", w.name))}
 
             ${
               !w.variant && (w.kills || w.shots || w.furthest_kill_m)
@@ -488,14 +757,16 @@ export function createProgressView({
     root.querySelector("#pv-dossier-backdrop")?.addEventListener("click", (e) => {
       if (e.target.id === "pv-dossier-backdrop") closeOverlayDrawer();
     });
+    bindDossierNav(root, nav);
+    bindWikiToggle(root, lookupWiki("weapons", w.name));
   }
 
-  function openVehicleDossier(v, forceReveal = false) {
+  function openVehicleDossier(v, forceReveal = false, nav = null) {
     const root = document.getElementById("drawer-root");
     if (!root || !v || !progressData) return;
     closeMoreMenu();
     if (spoilerShield && !v.discovered && !forceReveal) {
-      renderSpoilerLockedDrawer(vehPageLabel(v.page), () => openVehicleDossier(v, true));
+      renderSpoilerLockedDrawer(vehPageLabel(v.page), () => openVehicleDossier(v, true, nav));
       return;
     }
 
@@ -515,7 +786,7 @@ export function createProgressView({
               <span class="dossier-eyebrow">${esc(vehPageLabel(v.page))}</span>
               <h2 class="drawer-title">${esc(v.name)}</h2>
             </div>
-            <button type="button" class="icon-btn" id="btn-dossier-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+            ${renderDossierHeadActions(nav)}
           </div>
           <div class="drawer-body dossier-body">
             ${
@@ -541,6 +812,7 @@ export function createProgressView({
                 )
                 .join("")}
             </dl>
+            ${renderWikiBlockHtml(lookupWiki("vehicles", v.name))}
           </div>
         </aside>
       </div>`;
@@ -551,6 +823,8 @@ export function createProgressView({
     root.querySelector("#pv-dossier-backdrop")?.addEventListener("click", (e) => {
       if (e.target.id === "pv-dossier-backdrop") closeOverlayDrawer();
     });
+    bindDossierNav(root, nav);
+    bindWikiToggle(root, lookupWiki("vehicles", v.name));
   }
 
   /* ---------------- Discreet More Menu (Spoiler Pref + Save Switcher) ---------------- */
@@ -1056,30 +1330,42 @@ export function createProgressView({
     if (clkStr) metaParts.push(clkStr);
     if (ds.uds_synced_at && !isHistory) metaParts.push(t("progress.updated_inline", { time: formatRelativeTime(ds.uds_synced_at) }));
 
-    const comp = ov.compendium;
-    const chal = ov.challenges;
+    const overallPct = sd.completion?.overall_pct ?? (isHistory ? null : ov.overall_completion_pct);
+    const comp = sd.compendium_summary?.total ? sd.compendium_summary : ov.compendium;
+    const chal = sd.challenges?.total > 0 ? sd.challenges : ov.challenges;
     const metrics = [];
-    if (comp) {
+    if (overallPct !== null && overallPct !== undefined) {
       metrics.push(`
         <div class="pv-metric-cell">
           <div class="pv-metric-top">
+            <span>${esc(t("progress.metric_overall"))}</span>
+            <span class="tabular-num">${esc(fmtPct(overallPct))}</span>
+          </div>
+          <div class="pv-metric-val tabular-num">${esc(fmtPct(overallPct))}</div>
+          <div class="pv-line-track"><div class="pv-line-fill" style="width:${Math.min(100, Number(overallPct) || 0)}%"></div></div>
+        </div>`);
+    }
+    if (comp) {
+      metrics.push(`
+        <button type="button" class="pv-metric-cell clickable" id="btn-kpi-compendium">
+          <div class="pv-metric-top">
             <span>${esc(t("progress.metric_compendium"))}</span>
-            <span class="tabular-num">${esc(fmtPct(comp.pct))}</span>
+            <span class="tabular-num">${esc(fmtPct(comp.pct))} ›</span>
           </div>
           <div class="pv-metric-val tabular-num">${comp.discovered} <span>/ ${comp.total}</span></div>
           <div class="pv-line-track"><div class="pv-line-fill teal" style="width:${Math.min(100, comp.pct)}%"></div></div>
-        </div>`);
+        </button>`);
     }
     if (chal) {
       metrics.push(`
-        <div class="pv-metric-cell">
+        <button type="button" class="pv-metric-cell clickable" id="btn-kpi-challenges">
           <div class="pv-metric-top">
             <span>${esc(t("progress.metric_challenges"))}</span>
-            <span class="tabular-num">${esc(fmtPct(chal.pct))}</span>
+            <span class="tabular-num">${esc(fmtPct(chal.pct))} ›</span>
           </div>
           <div class="pv-metric-val tabular-num">${chal.completed} <span>/ ${chal.total}</span></div>
           <div class="pv-line-track"><div class="pv-line-fill amber" style="width:${Math.min(100, chal.pct)}%"></div></div>
-        </div>`);
+        </button>`);
     }
     if (trSum) {
       metrics.push(`
@@ -1101,7 +1387,12 @@ export function createProgressView({
     const gangOps = sd.gang_operations || [];
     const ledger = sd.bank_ledger || [];
 
-    const renderCharBlock = (name, monogram, accentCls, c) => `
+    const renderCharBlock = (name, monogram, accentCls, c) => {
+      const totalCash = Number(c.money || 0);
+      const bankCash = Number(c.bank || 0);
+      const cashOnHand = Math.max(0, totalCash - bankCash);
+      const hasSplit = totalCash > 0 && (bankCash > 0 || cashOnHand > 0);
+      return `
       <div class="pv-char-block ${accentCls}">
         <div class="pv-char-top">
           <div class="pv-char-identity">
@@ -1117,9 +1408,17 @@ export function createProgressView({
           </div>
           <div class="pv-char-money-box">
             <span class="pv-char-money-label">${esc(t("progress.char_money"))}</span>
-            <strong class="pv-char-money tabular-num">${esc(fmtMoney(c.money))}</strong>
+            <strong class="pv-char-money tabular-num">${esc(fmtMoney(totalCash))}</strong>
           </div>
         </div>
+        ${
+          hasSplit
+            ? `<div class="pv-cash-split tabular-num">
+                 <span>${esc(t("progress.char_bank"))} <strong>${esc(fmtMoney(bankCash))}</strong></span>
+                 <span class="${cashOnHand >= 1000 ? "pv-cash-warn" : ""}">${esc(t("progress.char_cash_hand"))} <strong>${esc(fmtMoney(cashOnHand))}</strong></span>
+               </div>`
+            : ""
+        }
         <div class="pv-char-stats">
           <div class="pv-mini-stat"><span>${esc(t("progress.char_kills"))}</span><strong class="tabular-num">${Number(c.kills || 0).toLocaleString()}</strong></div>
           <div class="pv-mini-stat"><span>${esc(t("progress.char_headshots"))}</span><strong class="tabular-num">${Number(c.headshots || 0).toLocaleString()}${c.kills ? ` (${fmtPct(c.headshot_pct)})` : ""}</strong></div>
@@ -1135,6 +1434,7 @@ export function createProgressView({
             : ""
         }
       </div>`;
+    };
 
     const relScore = Number(rel.score || 0);
     const relPct = Math.min(100, Math.max(0, relScore));
@@ -1147,7 +1447,13 @@ export function createProgressView({
       },
       { label: t("progress.career_speed"), val: cr.fastest_speed_kmh ? `${cr.fastest_speed_kmh} km/h` : "—", sub: "" },
       { label: t("progress.career_furthest"), val: cr.furthest_kill_m ? `${cr.furthest_kill_m} m` : "—", sub: "" },
-      { label: t("progress.career_regions"), val: Number(cr.fog_regions || 0).toLocaleString(), sub: "" },
+      {
+        label: t("progress.career_regions"),
+        val: cr.fog_regions_total
+          ? `${Number(cr.fog_regions || 0).toLocaleString()} / ${Number(cr.fog_regions_total).toLocaleString()}`
+          : Number(cr.fog_regions || 0).toLocaleString(),
+        sub: cr.fog_pct ? fmtPct(cr.fog_pct) : "",
+      },
       {
         label: t("progress.career_crime"),
         val: String(Number(cr.robberies_count || 0) + Number(cr.carjackings || 0)),
@@ -1190,13 +1496,83 @@ export function createProgressView({
 
         ${
           relScore > 0 || rel.level
-            ? `<div class="pv-bond-row">
-                 <div class="pv-bond-head">
-                   <span>${esc(t("progress.relationship_label"))}</span>
-                   <span class="tabular-num"><strong>${esc(t("progress.relationship_lv", { lv: rel.level || 1 }))}</strong> · ${relScore} / 100</span>
+            ? (() => {
+                const lv = Math.max(1, Math.min(4, Number(rel.level || 1)));
+                const zh = isZh();
+                const tiers = zh
+                  ? [
+                      { lv: 1, short: "疏离", name: "感情疏离 (Running on Empty)" },
+                      { lv: 2, short: "搭档", name: "犯罪搭档 (Partners in Crime)" },
+                      { lv: 3, short: "热恋", name: "热恋期 (Crazy in Love)" },
+                      { lv: 4, short: "炙热", name: "炙热羁绊 (Hot Together)" },
+                    ]
+                  : [
+                      { lv: 1, short: "Empty", name: "Running on Empty" },
+                      { lv: 2, short: "Partners", name: "Partners in Crime" },
+                      { lv: 3, short: "In Love", name: "Crazy in Love" },
+                      { lv: 4, short: "Hot Together", name: "Hot Together" },
+                    ];
+                const curTier = tiers[lv - 1] || tiers[0];
+                return `
+                  <div class="pv-bond-card">
+                    <div class="pv-bond-head">
+                      <div>
+                        <span class="pv-bond-label">${esc(t("progress.relationship_label"))}</span>
+                        <div class="pv-bond-tier-name">${esc(curTier.name)}</div>
+                      </div>
+                      <span class="pv-bond-score tabular-num"><strong>Lv.${lv}</strong> / 4 · ${relScore}/100</span>
+                    </div>
+                    <div class="pv-bond-tiers" aria-hidden="true">
+                      ${tiers
+                        .map(
+                          (tr) => `
+                          <div class="pv-bond-tier ${tr.lv < lv ? "passed" : tr.lv === lv ? "current" : ""}">
+                            <div class="pv-bond-tier-bar"></div>
+                            <span>Lv.${tr.lv} ${esc(tr.short)}</span>
+                          </div>`
+                        )
+                        .join("")}
+                    </div>
+                    <details class="pv-bond-guide">
+                      <summary>${esc(zh ? "羁绊机制与结局影响（无剧透）" : "Bond mechanics & ending impact (spoiler-free)")}</summary>
+                      <div class="pv-bond-guide-body">
+                        <p><strong>${esc(zh ? "结局影响" : "Endings")}：</strong>${esc(
+                          zh
+                            ? "满级 Lv.4「炙热羁绊」是解锁最佳真结局的关键条件之一（另需保持专业犯罪档案与充足家庭存款）；若在第 5 章前跌至 Lv.1–2，将触发关系破裂/分道扬镳分支。"
+                            : "Max Lv.4 (Hot Together) is required for the best true ending (alongside a Professional criminal profile and sufficient shared savings). Dropping to Lv.1–2 by Chapter 5 unlocks the Breakup branch."
+                        )}</p>
+                        <p><strong>${esc(zh ? "如何提升" : "How to raise")}：</strong>${esc(
+                          zh
+                            ? "结伴抢劫与作案、共同参加健身/夜店/运动等开放世界活动、及时回复搭档来电短信、选择支持性对话；避免长期冷落或对抗性选项。"
+                            : "Commit robberies and heists together, do shared activities (gym, clubs, sports), reply promptly to calls/texts, and choose supportive dialogue. Avoid neglecting your partner."
+                        )}</p>
+                      </div>
+                    </details>
+                  </div>`;
+              })()
+            : ""
+        }
+
+        ${
+          sd.completion?.breakdown && Object.keys(sd.completion.breakdown).length
+            ? `<details class="pv-breakdown-details">
+                 <summary class="pv-breakdown-summary">
+                   <span>${esc(t("progress.breakdown_title"))}</span>
+                   <strong class="tabular-num">${esc(fmtPct(overallPct || 0))}</strong>
+                 </summary>
+                 <div class="pv-challenge-grid" style="margin-top:10px">
+                   ${Object.entries(sd.completion.breakdown)
+                     .map(([k, val]) => `
+                       <div class="pv-challenge-cell">
+                         <div class="pv-challenge-top">
+                           <span>${esc(t(`progress.bd_${k}`))}</span>
+                           <strong class="tabular-num">${esc(fmtPct(val))}</strong>
+                         </div>
+                         <div class="pv-line-track xs"><div class="pv-line-fill teal" style="width:${Math.min(100, Number(val) || 0)}%"></div></div>
+                       </div>`)
+                     .join("")}
                  </div>
-                 <div class="pv-line-track"><div class="pv-line-fill" style="width:${relPct}%"></div></div>
-               </div>`
+               </details>`
             : ""
         }
 
@@ -1365,8 +1741,8 @@ export function createProgressView({
 
   /* ---------------- Tab 2: Weapons (Mobile Compact List / Desktop 3-Col Gallery) ---------------- */
 
-  function renderWeaponsResultsHtml(items) {
-    if (!items.length) {
+  function renderWeaponsResultsHtml(items, refItems = []) {
+    if (!items.length && !refItems.length) {
       return `
         <div class="pv-empty-block">
           <p>${esc(t("progress.wep_empty"))}</p>
@@ -1378,12 +1754,14 @@ export function createProgressView({
         </div>`;
     }
 
+    const zh = isZh();
     const ordinary = items.filter((w) => !w.variant);
     const variants = items.filter((w) => w.variant);
     const renderList = (rows) => `<div class="pv-weapons-list">${rows
       .map((w) => {
+        const isRef = Boolean(w.reference_only);
         const isDiscovered = Boolean(w.discovered);
-        const isMasked = spoilerShield && !isDiscovered;
+        const isMasked = !isRef && spoilerShield && !isDiscovered;
         const sp = w.specs || {};
         const catLabel = t(`progress.wep_${w.category}`);
 
@@ -1392,17 +1770,21 @@ export function createProgressView({
           if (sp.clip_size > 0) metaParts.push(t("progress.wep_clip_short", { n: sp.clip_size }));
           if (sp.range_m > 0) metaParts.push(`${sp.range_m}m`);
         }
-        const statText = isDiscovered
-          ? w.kills > 0
-            ? t("progress.wep_kills", { n: w.kills })
-            : w.held_sec > 0
-              ? formatDuration(w.held_sec)
-              : ""
-          : t("progress.wep_unowned_tag");
+        const statText = isRef
+          ? zh
+            ? "图鉴参考"
+            : "Wiki Ref"
+          : isDiscovered
+            ? w.kills > 0
+              ? t("progress.wep_kills", { n: w.kills })
+              : w.held_sec > 0
+                ? formatDuration(w.held_sec)
+                : ""
+            : t("progress.wep_unowned_tag");
         const showDiscoveredInline = isDiscovered && weaponStatus !== "owned";
 
         return `
-          <button type="button" class="pv-wep-item ${isDiscovered ? "owned" : "unowned"} ${isMasked ? "masked" : ""}" data-open-weapon="${esc(w.id)}">
+          <button type="button" class="pv-wep-item ${isDiscovered ? "owned" : "unowned"} ${isRef ? "ref-only" : ""} ${isMasked ? "masked" : ""}" data-open-weapon="${esc(w.id)}">
             <div class="pv-wep-media">
               ${
                 w.image_url
@@ -1427,16 +1809,28 @@ export function createProgressView({
           </button>`;
       })
       .join("")}</div>`;
+    const refOpen = Boolean(weaponCat === "variants" || weaponQuery.trim() || !items.length);
     return `${ordinary.length ? renderList(ordinary) : ""}
       ${variants.length ? `<section class="pv-weapon-variants">
-        <h3 class="pv-block-heading">${esc(t("progress.wep_variants"))}</h3>
+        <h3 class="pv-block-heading">${esc(t("progress.wep_variants"))} <span class="pv-block-sub tabular-num">${variants.length}</span></h3>
         ${renderList(variants)}
-      </section>` : ""}`;
+      </section>` : ""}
+      ${refItems.length ? `<details class="pv-ref-weapons-section" ${refOpen ? "open" : ""}>
+        <summary class="pv-ref-weapons-head">
+          <div>
+            <h3 class="pv-block-heading" style="margin:0">${esc(zh ? "更多专属与变体武器" : "More Exclusive & Variant Weapons")}</h3>
+            <span class="pv-ref-weapons-note">${esc(zh ? "社区图鉴收录 · 暂不支持存档核验" : "Community wiki catalog · Not save-tracked yet")}</span>
+          </div>
+          <span class="pv-block-sub tabular-num">${refItems.length}</span>
+        </summary>
+        ${renderList(refItems)}
+      </details>` : ""}`;
   }
 
   function buildWeaponsTabHtml(sd) {
     const allWeps = weaponCatalog(sd);
     const items = filterWeapons(allWeps);
+    const refItems = filterWeapons(sd.weapon_reference_variants || []);
     const filterParts = [];
     if (weaponCat !== "all") filterParts.push(t(`progress.wep_${weaponCat}`));
     if (weaponStatus !== "all") filterParts.push(t(`progress.wep_filter_${weaponStatus}`));
@@ -1444,7 +1838,7 @@ export function createProgressView({
     return `
       <section class="pv-section">
         ${buildActionBarHtml({
-          leftHtml: `<span class="pv-bar-title">${esc(t("progress.tab_weapons"))}</span><span class="pv-bar-count tabular-num">${esc(discoveryCount(allWeps))}</span>`,
+          leftHtml: `<span class="pv-bar-count tabular-num">${esc(discoveryCount(allWeps))}</span>`,
           searchId: "pv-weapon-search",
           searchValue: weaponQuery,
           searchPlaceholder: t("progress.wep_search"),
@@ -1452,7 +1846,7 @@ export function createProgressView({
           filterActive: filterParts.length > 0,
           activeFilterText: filterParts.join(" · "),
         })}
-        <div id="pv-tab-results">${renderWeaponsResultsHtml(items)}</div>
+        <div id="pv-tab-results">${renderWeaponsResultsHtml(items, refItems)}</div>
       </section>`;
   }
 
@@ -1514,7 +1908,7 @@ export function createProgressView({
     return `
       <section class="pv-section">
         ${buildActionBarHtml({
-          leftHtml: `<span class="pv-bar-title">${esc(t("progress.veh_list_title"))}</span><span class="pv-bar-count tabular-num">${esc(discoveryCount(allItems))}</span>`,
+          leftHtml: `<span class="pv-bar-count tabular-num">${esc(discoveryCount(allItems))}</span>`,
           searchId: "pv-veh-search",
           searchValue: vehQuery,
           searchPlaceholder: t("progress.veh_search"),
@@ -1561,12 +1955,16 @@ export function createProgressView({
             ${rows
               .map((a) => {
                 const isMasked = spoilerShield && !a.discovered;
+                const thumbHtml = a.image_url && !isMasked
+                  ? `<span class="pv-animal-thumb"><img src="${esc(a.image_url)}" alt="${esc(a.name)}" loading="lazy" /></span>`
+                  : `<span class="pv-animal-thumb placeholder" aria-hidden="true"></span>`;
                 return `
-                  <div class="pv-animal-row ${a.discovered ? "discovered" : "undiscovered"}">
+                  <button type="button" class="pv-animal-row ${a.discovered ? "discovered" : "undiscovered"} ${isMasked ? "masked" : ""}" data-open-animal="${esc(a.id || a.name)}">
                     <span class="pv-row-check ${a.discovered ? "done" : ""}" aria-hidden="true">${a.discovered ? uiIcons.check : ""}</span>
+                    ${thumbHtml}
                     <span class="pv-animal-title">${esc(isMasked ? t("progress.wildlife_classified") : a.name)}</span>
                     ${a.rare && !isMasked ? `<span class="pv-rare-text">${esc(t("progress.wildlife_rare_tag"))}</span>` : ""}
-                  </div>`;
+                  </button>`;
               })
               .join("")}
           </div>
@@ -1575,20 +1973,196 @@ export function createProgressView({
       .join("")}</div>`;
   }
 
+  function openAnimalDossier(animal, forceReveal = false, nav = null) {
+    const root = document.getElementById("drawer-root");
+    if (!root || !animal) return;
+    closeMoreMenu();
+    const catLabel = t(`progress.wildlife_cat_${animal.category || "other"}`);
+    if (spoilerShield && !animal.discovered && !forceReveal) {
+      renderSpoilerLockedDrawer(catLabel, () => openAnimalDossier(animal, true, nav));
+      return;
+    }
+    const zh = isZh();
+    const wikiEnt = lookupWiki("animals", animal.name);
+    const statusLabel = animal.discovered ? t("progress.veh_status_discovered") : t("progress.veh_status_undiscovered");
+    const heroHtml = animal.image_url
+      ? `<div class="dossier-art-stage animal">
+           <img src="${esc(animal.image_url)}" alt="${esc(animal.name)}" decoding="async" />
+           ${animal.image_kind === "representative" ? `<span class="pv-img-rep-badge">${esc(zh ? "物种示意" : "Species illustration")}</span>` : ""}
+         </div>`
+      : "";
+    const wikiHtml = wikiEnt
+      ? renderWikiBlockHtml(wikiEnt)
+      : `<div class="dossier-block"><p class="pv-wiki-summary">${esc(
+          zh ? "该物种已收录在游戏图鉴中，社区 Wiki 暂无更多栖息地介绍。" : "Listed in the in-game wildlife compendium. No community wiki entry yet."
+        )}</p></div>`;
+
+    root.innerHTML = `
+      <div class="drawer-backdrop progress-dossier-backdrop theme-gta6" id="pv-dossier-backdrop">
+        <aside class="drawer-panel progress-dossier-panel" role="dialog" aria-modal="true" aria-label="${esc(animal.name)}">
+          <div class="drawer-head">
+            <div class="dossier-head-meta">
+              <span class="dossier-eyebrow">${esc(catLabel)}</span>
+              <h2 class="drawer-title">${esc(animal.name)}</h2>
+            </div>
+            ${renderDossierHeadActions(nav)}
+          </div>
+          <div class="drawer-body dossier-body">
+            ${heroHtml}
+            <div class="dossier-meta-line">
+              <span class="pv-state-text ${animal.discovered ? "done" : "locked"}">${esc(statusLabel)}</span>
+              ${
+                animal.rare
+                  ? `<span class="pv-sep" aria-hidden="true">·</span>
+                     <span class="pv-rare-text">${esc(t("progress.wildlife_rare_tag"))}</span>`
+                  : ""
+              }
+            </div>
+            ${wikiHtml}
+          </div>
+        </aside>
+      </div>`;
+
+    const panel = root.querySelector(".progress-dossier-panel");
+    pushOverlay({ id: "progress-dossier", container: panel, onClose: closeOverlayDrawer });
+    root.querySelector("#btn-dossier-close")?.addEventListener("click", closeOverlayDrawer);
+    root.querySelector("#pv-dossier-backdrop")?.addEventListener("click", (e) => {
+      if (e.target.id === "pv-dossier-backdrop") closeOverlayDrawer();
+    });
+    bindDossierNav(root, nav);
+    bindWikiToggle(root, wikiEnt);
+  }
+
+  const COLLECTIBLE_GUIDES = {
+    "cocaine flamingos": {
+      zh: {
+        how: "分布在草坪和庭院中的粉色火烈鸟摆件。区分真假关键：真品是黑白喙（黄黑喙是普通装饰不可打碎），开枪或近战打碎后会掉落可卡因，可卖给黑市换钱。",
+        reward: "打碎 50 个解锁「充气火烈鸟」作弊码；100% 完成度需收集 100 / 125 个。",
+      },
+      en: {
+        how: "Pink lawn flamingos scattered across yards and gardens. Real ones have a black-and-white beak (yellow-and-black ones are fake). Break them open for cocaine you can sell to fences.",
+        reward: "50 unlocks the Inflatable Flamingo cheat; 100 of 125 count toward 100% completion.",
+      },
+    },
+    "collectible cards": {
+      zh: {
+        how: "全图共 18 个主题卡组、480 张收藏卡（如罪恶城火烈鸟 24 张等），常见于室内桌面、柜台与隐藏角落。",
+        reward: "集齐任意 3 套解锁奖杯「别碰我的卡组」；100% 完成度需集齐 15 套；集齐罪恶城火烈鸟 24 张解锁「泡泡糖星光滤镜」作弊码。",
+      },
+      en: {
+        how: "480 cards across 18 themed sets (e.g. Vice City Flamingos 24) tucked on desks, counters, and hidden interiors across Leonida.",
+        reward: "3 complete sets earn the Don't Touch My Deck trophy; 15 sets count toward 100%; Vice City Flamingos (24) unlocks the Bubblegum filter cheat.",
+      },
+    },
+    "luxury watches": {
+      zh: {
+        how: "藏在高安保区域、豪宅、保险箱以及地图金色图标的帮派据点中（含 Ark Royal、Crowex、Novak Laurent 等品牌）。",
+        reward: "解锁对应穿戴饰品；收集 10 块解锁「快进游戏时间」作弊码，收集 20 块解锁「暂停游戏时间」作弊码。",
+      },
+      en: {
+        how: "Hidden inside high-security areas, upscale villas, safes, and gold-icon gang operations (Ark Royal, Crowex, Novak Laurent, etc.).",
+        reward: "Unlocks wearable watch accessories; 10 unlocks Move Time Forward cheat, 20 unlocks Pause Time of Day cheat.",
+      },
+    },
+    "basketball hoops": {
+      zh: {
+        how: "分布在雷奥奈达各社区球场、公园与后院，靠近投篮命中一球即可计入图鉴。",
+        reward: "关联多项「运动」挑战：一天投中 3 处（篮球新秀）、五县各投中 1 处（五县巡回投篮）、全图 100 处全部投中（百筐灌篮王）。",
+      },
+      en: {
+        how: "Community courts, parks, and backyard hoops across Leonida—sink a shot at each hoop to register it.",
+        reward: "Progresses Sports challenges: 3 in a day (Basketball Rookie), every county (Basketball Tour), and all 100 hoops (Basketball Pro).",
+      },
+    },
+    "Ahol street art": {
+      zh: {
+        how: "涂鸦艺术家 Ahol 的标志性街头涂鸦作品，分布在城市外墙、小巷与垃圾箱旁，用手机靠近扫描或互动即可收集。",
+        reward: "计入全图街头艺术收集（共 112 处），适合配合 AI 爽窥与探索挑战顺路扫图。",
+      },
+      en: {
+        how: "Street art tags by Ahol planted on urban walls, alleys, and dumpsters. Scan or interact with your phone nearby.",
+        reward: "Tracks all 112 Geographies of Trash street art pieces across Leonida.",
+      },
+    },
+    "gold doubloons": {
+      zh: {
+        how: "散落在海岸线、海滩冲刷带、海底废墟与沉船点周边，建议配合潜水装备或金属探测器搜寻。",
+        reward: "共 99 枚古金币，可高价出售给黑市销赃人，并与肯顿沉船寻宝支线密切相关。",
+      },
+      en: {
+        how: "Vintage coins along beaches, coastal drift lines, underwater ruins, and shipwrecks. Best hunted with scuba gear or the Metal Detector.",
+        reward: "99 doubloons total; sell to fences for high payouts alongside Kenton's shipwreck treasure hunt.",
+      },
+    },
+    magazines: {
+      zh: {
+        how: "分布在公寓、餐馆、候车室、书架与床头柜等室内场景，靠近拾取阅读即可。",
+        reward: "与书籍、漫画、换书箱共同计入 34 处书刊收藏（100% 完成度需收集 30 处），同时解锁对应杂志风格。",
+      },
+      en: {
+        how: "Found on shelves, nightstands, diners, and waiting areas inside interiors.",
+        reward: "Counts toward the 34 Magazines/Books/Comics collection (30 needed for 100% completion) and unlocks magazine styles.",
+      },
+    },
+    "magazine styles": {
+      zh: {
+        how: "在地图各处拾取并翻阅时尚、生活方式类杂志后自动解锁的造型与风格条目。",
+        reward: "解锁可在理发店/衣柜使用的专属发型、穿搭与外观风格（共 39 种）。",
+      },
+      en: {
+        how: "Unlocked by finding and reading fashion and lifestyle magazines across Leonida.",
+        reward: "Unlocks 39 exclusive wardrobe, hair, and styling options.",
+      },
+    },
+    "library book swaps": {
+      zh: {
+        how: "分布在社区路边与公园里的 7 个公共免费换书小木箱（Book Swap），靠近互动即可收集。",
+        reward: "计入 34 处书刊总收藏（100% 完成度需收集其中 30 处）。",
+      },
+      en: {
+        how: "7 public roadside Book Swap boxes scattered across neighborhoods and parks—interact to collect.",
+        reward: "Counts toward the 34 Magazines, Books & Comics collection (30 required for 100% completion).",
+      },
+    },
+    "Wyman's cars": {
+      zh: {
+        how: "与 Wyman 相关的 5 辆特殊不可拖吊载具（终极版/专属隐藏点位），需在地图隐蔽位置找到并解锁。",
+        reward: "集齐全部 5 辆特殊载具并计入收藏图鉴。",
+      },
+      en: {
+        how: "5 rare untowable vehicles tied to Wyman's collection hidden in secluded spots across Leonida (Ultimate Edition).",
+        reward: "Collects all 5 unique Wyman vehicles in your compendium.",
+      },
+    },
+  };
+
   function renderCollectiblesHtml(sd) {
     const colCats = sd.collectibles?.categories || [];
     if (!colCats.length) {
       return `<div class="pv-empty-block"><p>${esc(t("progress.wildlife_empty"))}</p></div>`;
     }
+    const zh = isZh();
+    const topLinksHtml = `
+      <div class="pv-ext-links" style="margin:2px 0 12px">
+        <a class="pv-ext-link" href="https://mapgenie.io/grand-theft-auto-6/maps/leonida" target="_blank" rel="noopener noreferrer">${zh ? "MapGenie 互动地图 ↗" : "MapGenie Map ↗"}</a>
+        <a class="pv-ext-link" href="https://www.powerpyx.com/gta-6-grand-theft-auto-vi-wiki-strategy-guide/" target="_blank" rel="noopener noreferrer">${zh ? "PowerPyx 攻略库 ↗" : "PowerPyx Guides ↗"}</a>
+      </div>`;
     return `
+      ${topLinksHtml}
       <div class="pv-col-list">
         ${colCats
           .map((c) => {
-            const canExpand = Boolean(c.items?.length);
+            const guide = COLLECTIBLE_GUIDES[c.category]?.[zh ? "zh" : "en"] || null;
+            const canExpand = Boolean(c.items?.length || guide);
             const pct = c.total > 0 ? Math.min(100, (c.found / c.total) * 100) : 0;
             const label = colCatLabel(c.category);
+            const isIconImg = Boolean(c.image_url && /\.(webp|svg)$/i.test(c.image_url));
+            const thumbHtml = c.image_url
+              ? `<span class="pv-col-thumb ${isIconImg ? "is-icon" : ""}"><img src="${esc(c.image_url)}" alt="${esc(label)}" loading="lazy" /></span>`
+              : "";
             const header = `
                 <div class="pv-col-top">
+                  ${thumbHtml}
                   <span class="pv-col-name">${esc(label)}</span>
                   <span class="pv-col-num tabular-num">${c.total > 0
                     ? `<strong>${c.found}</strong> / ${c.total}`
@@ -1599,13 +2173,34 @@ export function createProgressView({
                   <div class="pv-line-fill ${pct >= 100 ? "done" : "amber"}" style="width:${pct}%"></div>
                 </div>` : ""}`;
             if (!canExpand) return `<div class="pv-col-row"><div class="pv-col-summary">${header}</div></div>`;
-            return `<details class="pv-col-row">
-              <summary class="pv-col-summary">${header}</summary>
-              <ul class="pv-col-items">${c.items.map((item) => `
+            const guideImgHtml = c.image_url && !isIconImg
+              ? `<div class="pv-col-guide-cover"><img src="${esc(c.image_url)}" alt="${esc(label)}" loading="lazy" /></div>`
+              : "";
+            const specificLink =
+              c.category === "cocaine flamingos"
+                ? `<div class="pv-ext-links"><a class="pv-ext-link" href="https://www.ign.com/wikis/gta-6/Cocaine_Flamingos" target="_blank" rel="noopener noreferrer">${zh ? "IGN 火烈鸟专页攻略 ↗" : "IGN Flamingos Guide ↗"}</a></div>`
+                : "";
+            const guideHtml = guide
+              ? `<div class="pv-col-guide">
+                   ${guideImgHtml}
+                   <div class="pv-col-guide-copy">
+                     <p><strong>${zh ? "搜寻攻略" : "How to find"}：</strong>${esc(guide.how)}</p>
+                     <p class="pv-col-guide-reward"><strong>${zh ? "奖励与进度" : "Rewards"}：</strong>${esc(guide.reward)}</p>
+                     ${specificLink}
+                   </div>
+                 </div>`
+              : "";
+            const itemsHtml = c.items?.length
+              ? `<ul class="pv-col-items">${c.items.map((item) => `
                 <li class="pv-col-item">
                   <span>${esc(spoilerShield && !item.found ? t("progress.col_hidden") : collectibleName(item, c.category))}</span>
                   <span class="pv-state-text ${item.found ? "done" : "locked"}">${esc(t(item.found ? "progress.col_found" : "progress.col_not_found"))}</span>
-                </li>`).join("")}</ul>
+                </li>`).join("")}</ul>`
+              : "";
+            return `<details class="pv-col-row">
+              <summary class="pv-col-summary">${header}</summary>
+              ${guideHtml}
+              ${itemsHtml}
             </details>`;
           })
           .join("")}
@@ -1617,41 +2212,33 @@ export function createProgressView({
     const colCats = sd.collectibles?.categories || [];
     const hasCols = colCats.length > 0;
     const isAnimals = wildlifeSub !== "collectibles" || !hasCols;
-    const shownAnimals = isAnimals ? filterAnimals(allAnimals) : [];
 
-    const filterParts = [];
-    if (isAnimals) {
-      if (animalCat !== "all") filterParts.push(t(`progress.wildlife_cat_${animalCat}`));
-      if (animalStatus !== "all") filterParts.push(t(`progress.veh_filter_${animalStatus}`));
+    if (!isAnimals) {
+      return `
+        <section class="pv-section">
+          <div id="pv-tab-results">${renderCollectiblesHtml(sd)}</div>
+        </section>`;
     }
 
-    const leftHtml = hasCols
-      ? `<div class="pv-sub-switch" role="tablist">
-           <button type="button" class="pv-sub-switch-btn ${isAnimals ? "active" : ""}" data-wildlife-sub="animals">
-             ${esc(t("progress.wildlife_view_animals"))}
-             ${isAnimals ? `<span class="pv-sub-count tabular-num">
-               <span class="pv-sub-count-label">${esc(t("progress.veh_status_discovered"))} </span>
-               ${allAnimals.filter((animal) => animal.discovered).length} / ${allAnimals.length}
-             </span>` : ""}
-           </button>
-           <button type="button" class="pv-sub-switch-btn ${!isAnimals ? "active" : ""}" data-wildlife-sub="collectibles">
-             ${esc(t("progress.wildlife_view_collectibles"))}
-           </button>
-         </div>`
-      : `<span class="pv-bar-title">${esc(t("progress.wildlife_view_animals"))}</span><span class="pv-bar-count tabular-num">${esc(discoveryCount(allAnimals))}</span>`;
+    const shownAnimals = filterAnimals(allAnimals);
+    const filterParts = [];
+    if (animalCat !== "all") filterParts.push(t(`progress.wildlife_cat_${animalCat}`));
+    if (animalStatus !== "all") filterParts.push(t(`progress.veh_filter_${animalStatus}`));
+
+    const leftHtml = `<span class="pv-bar-count tabular-num">${esc(discoveryCount(allAnimals))}</span>`;
 
     return `
       <section class="pv-section">
         ${buildActionBarHtml({
           leftHtml,
-          searchId: isAnimals ? "pv-animal-search" : "",
+          searchId: "pv-animal-search",
           searchValue: animalQuery,
           searchPlaceholder: t("progress.wildlife_search"),
-          showFilter: isAnimals,
+          showFilter: true,
           filterActive: filterParts.length > 0,
           activeFilterText: filterParts.join(" · "),
         })}
-        <div id="pv-tab-results">${isAnimals ? renderAnimalsResultsHtml(shownAnimals) : renderCollectiblesHtml(sd)}</div>
+        <div id="pv-tab-results">${renderAnimalsResultsHtml(shownAnimals)}</div>
       </section>`;
   }
 
@@ -1680,17 +2267,478 @@ export function createProgressView({
     const allMissions = sd.missions?.items || [];
     const q = missionQuery.trim().toLowerCase();
     const filtered = q ? allMissions.filter((m) => m.title.toLowerCase().includes(q)) : allMissions;
+    const zh = isZh();
 
     return `
       <section class="pv-section">
         ${buildActionBarHtml({
-          leftHtml: `<span class="pv-bar-title">${esc(t("progress.missions_title"))}</span><span class="pv-bar-count tabular-num" id="pv-result-count">${filtered.length}</span>`,
+          leftHtml: `<span class="pv-bar-count tabular-num" id="pv-result-count">${filtered.length}</span><a class="pv-ext-link compact" href="https://www.ign.com/wikis/gta-6/Walkthrough" target="_blank" rel="noopener noreferrer">${zh ? "IGN 任务攻略 ↗" : "IGN Walkthrough ↗"}</a>`,
           searchId: "pv-mission-search",
           searchValue: missionQuery,
           searchPlaceholder: t("progress.missions_search"),
           showFilter: false,
         })}
         <div id="pv-tab-results">${renderMissionsResultsHtml(filtered)}</div>
+      </section>`;
+  }
+
+  /* ---------------- Unified Compendium Tab (Weapons / Vehicles / Animals / Collectibles / People) ---------------- */
+
+  const PEOPLE_BIO = {
+    jason: { full: "Jason Duval", role: "双主角 · 前军人", bio: "成长于骗子与帮派之间，退伍后在雷奥奈达礁岛群为毒枭布莱恩·赫德做事，与露西娅共同卷入席卷全州的犯罪漩涡。" },
+    lucia: { full: "Lucia Caminos", role: "双主角 · 前囚犯", bio: "自小被父亲教导如何反击，曾因保护家人入狱，出狱后与杰森携手在罪恶城与雷奥奈达谋求翻身。" },
+    brian: { full: "Brian Heder", role: "礁岛老牌走私大佬", bio: "雷奥奈达礁岛群的老派毒品走私头目，表面随和像海滩老饕，实则精明狠辣，也是杰森的雇主与房东。" },
+    cal: { full: "Cal Hampton", role: "杰森挚友 · 阴谋论者", bio: "杰森的铁杆好友，热衷监听海岸警卫队无线电与各种阴谋论，虽然神经过敏但对杰森极其忠诚。" },
+    "dre'quan": { full: "Dre'Quan Priest", role: "唱片厂牌合伙人", bio: "Only Raw Records 的年轻音乐操盘手，与罪恶城传奇人物 Boobie Ike 合作，一心追逐名利与街头地位。" },
+    wyman: { full: "Wyman", role: "波特盖尔霍恩修车与中间人", bio: "经营 Wyman's World 汽车拆解场的怪咖机械师，会委托主角寻找稀有经典车与改装零件。" },
+    kenton: { full: "Kenton Rees", role: "沉船寻宝人", bio: "在 Key Lento 经营 Island Dreams 海滩小店的寻宝猎人，委托玩家潜海打捞沉船宝藏。" },
+    "bret vogel": { full: "Bret Vogel", role: "杰森昔日战友 · 狩猎向导", bio: "杰森的军队老战友，经营 Killtelligence 狩猎俱乐部，委托玩家追踪雷奥奈达的独特野生动物。" },
+    billy: { full: "Billy", role: "越野摩托帮头领", bio: "活跃在 Thrillbilly Mud Club 一带的越野摩托帮首领，拥有独立的陌生人任务线。" },
+    brittney: { full: "Brittney", role: "越野摩托帮成员", bio: "比利旗下越野摩托帮的骑手成员。" },
+    donnie: { full: "Donnie", role: "水上飞机飞行员", bio: "与布莱恩·赫德走私网络关联的水上飞机驾驶员，同时也收购黑市货物。" },
+    dunk: { full: "Dunk", role: "波特盖尔霍恩黑市销赃人", bio: "波特盖尔霍恩的毒贩与黑市销赃联系人，会为主角标记抢劫目标。" },
+    joey: { full: "Joey", role: "Coastal Auto Care 技师", bio: "负责修理杰森那辆 70 款肌肉车的海滨修车厂技师。" },
+    kat: { full: "Kat", role: "杰森与露西娅的朋友", bio: "经常与 Mattia 一同出现的熟人。" },
+    mattia: { full: "Mattia", role: "杰森与露西娅的朋友", bio: "经常与 Kat 一同出现的熟人。" },
+    mandy: { full: "Mandy", role: "Key Lento 租客", bio: "居住在 Key Lento、租住布莱恩·赫德房产的当地居民。" },
+    dobbs: { full: "Dobbs", role: "单身派对游客", bio: "参加肯顿深海潜水行程的三位单身派对游客之一。" },
+    "parole officer": { full: "Parole Officer", role: "假释官", bio: "负责监管露西娅出狱后假释条件的官方监管人员。" },
+    "metal detector": { full: "Metal Detector · 金属探测器", role: "探索装备", bio: "用于探测海滩、荒野与沉船周边隐藏金属宝藏与收集品的便携装备。" },
+  };
+
+  function getPersonMeta(name, isGear = false) {
+    const key = String(name || "").trim().toLowerCase();
+    const zh = isZh();
+    const wikiEnt = isGear ? null : lookupWiki("characters", name);
+    const fallback = PEOPLE_BIO[key];
+    const role = wikiEnt
+      ? (zh && wikiEnt.role_zh ? wikiEnt.role_zh : wikiEnt.role || fallback?.role || "")
+      : fallback?.role || (isGear ? t("progress.equipment_label") : "雷奥奈达已结识人物");
+    return {
+      key,
+      name,
+      full: wikiEnt?.name || fallback?.full || name,
+      role: role || (isGear ? t("progress.equipment_label") : (zh ? "已结识人物" : "Person Met")),
+      bio: fallback?.bio || "",
+      wikiEnt,
+      isGear,
+    };
+  }
+
+  function resolvePersonAvatar(meta, sd) {
+    if (!meta || meta.isGear) return "";
+    const chars = sd?.characters || {};
+    if (meta.key === "jason" && chars.jason?.avatar_url) return chars.jason.avatar_url;
+    if (meta.key === "lucia" && chars.lucia?.avatar_url) return chars.lucia.avatar_url;
+    const map = sd?.character_avatars || {};
+    const fold = (s) =>
+      String(s || "")
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim()
+        .toLowerCase();
+    const slugify = (s) => fold(s).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const compact = (s) => fold(s).replace(/['’]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const candidates = [
+      meta.wikiEnt?.slug,
+      slugify(meta.full),
+      compact(meta.full),
+      slugify(meta.name),
+      compact(meta.name),
+      fold(meta.key),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (map[c]) return map[c];
+    }
+    return "";
+  }
+
+  function openPersonDossier(meta, sd, nav = null) {
+    const root = document.getElementById("drawer-root");
+    if (!root) return;
+    closeMoreMenu();
+    const zh = isZh();
+    const avatarUrl = resolvePersonAvatar(meta, sd);
+    const heroHtml = avatarUrl
+      ? `<div class="dossier-art-stage person">
+           <img src="${esc(avatarUrl)}" alt="${esc(meta.full)}" decoding="async" />
+         </div>`
+      : "";
+    const wikiHtml = meta.wikiEnt
+      ? renderWikiBlockHtml(meta.wikiEnt)
+      : `<div class="dossier-block"><p class="pv-wiki-summary">${esc(meta.bio || (zh ? "已在你的当前存档图鉴中记录，社区 Wiki 暂未收录更多详细介绍。" : "Recorded in your save compendium. No community wiki entry yet."))}</p></div>`;
+    const VERIFIED_GTABASE_CHARS = new Set([
+      "brian-heder",
+      "cal-hampton",
+      "boobie-ike",
+      "raul-bautista",
+      "bae-luxe",
+      "roxy",
+      "wyman",
+    ]);
+    const gtabaseSlug =
+      meta.wikiEnt?.slug && !meta.isGear && VERIFIED_GTABASE_CHARS.has(meta.wikiEnt.slug) ? meta.wikiEnt.slug : "";
+    const extHtml = gtabaseSlug
+      ? `<div class="pv-ext-links" style="margin-top:12px">
+           <a class="pv-ext-link" href="https://www.gtabase.com/characters/gta-6/${encodeURIComponent(gtabaseSlug)}" target="_blank" rel="noopener noreferrer">${zh ? "在 GTABase 查看完整档案 ↗" : "Full Profile on GTABase ↗"}</a>
+         </div>`
+      : "";
+
+    root.innerHTML = `
+      <div class="drawer-backdrop progress-dossier-backdrop theme-gta6" id="pv-dossier-backdrop">
+        <aside class="drawer-panel progress-dossier-panel" role="dialog" aria-modal="true" aria-label="${esc(meta.full)}">
+          <div class="drawer-head">
+            <div class="dossier-head-meta">
+              <span class="dossier-eyebrow">${esc(meta.role)}</span>
+              <h2 class="drawer-title">${esc(meta.full)}</h2>
+            </div>
+            ${renderDossierHeadActions(nav)}
+          </div>
+          <div class="drawer-body dossier-body">
+            ${heroHtml}
+            <div class="dossier-meta-line">
+              <span class="pv-state-text done">${esc(meta.isGear ? (zh ? "已持有装备" : "Owned Gear") : (zh ? "已结识" : "Met"))}</span>
+              ${
+                meta.name !== meta.full
+                  ? `<span class="pv-sep" aria-hidden="true">·</span>
+                     <span class="dossier-owners">${esc(meta.name)}</span>`
+                  : ""
+              }
+            </div>
+            ${wikiHtml}
+            ${extHtml}
+          </div>
+        </aside>
+      </div>`;
+
+    const panel = root.querySelector(".progress-dossier-panel");
+    pushOverlay({ id: "progress-dossier", container: panel, onClose: closeOverlayDrawer });
+    root.querySelector("#btn-dossier-close")?.addEventListener("click", closeOverlayDrawer);
+    root.querySelector("#pv-dossier-backdrop")?.addEventListener("click", (e) => {
+      if (e.target.id === "pv-dossier-backdrop") closeOverlayDrawer();
+    });
+    bindDossierNav(root, nav);
+    bindWikiToggle(root, meta.wikiEnt);
+  }
+
+  function renderPeopleHtml(sd) {
+    const people = sd.compendium_summary?.people || {};
+    const equip = sd.compendium_summary?.equipment || {};
+    const pNames = people.names || [];
+    const eNames = equip.names || [];
+    const allCards = [
+      ...pNames.map((n) => getPersonMeta(n, false)),
+      ...eNames.map((n) => getPersonMeta(n, true)),
+    ];
+    // Put characters with rich wiki/bios first so the grid looks informative immediately
+    allCards.sort((a, b) => {
+      const ha = a.wikiEnt || PEOPLE_BIO[a.key] ? 0 : 1;
+      const hb = b.wikiEnt || PEOPLE_BIO[b.key] ? 0 : 1;
+      if (ha !== hb) return ha - hb;
+      return a.name.localeCompare(b.name);
+    });
+    return `
+      <div class="pv-block">
+        <div class="pv-block-head-row">
+          <h3 class="pv-block-heading">${esc(t("progress.people_title"))}</h3>
+          <span class="pv-block-sub tabular-num">${esc(t("progress.people_count", { count: people.discovered || pNames.length }))}</span>
+        </div>
+        <div class="pv-people-grid">
+          ${allCards
+            .map((m) => {
+              const av = resolvePersonAvatar(m, sd);
+              return `
+                <button type="button" class="pv-person-card ${m.isGear ? "gear" : ""}" data-open-person="${esc(m.name)}" data-person-gear="${m.isGear ? "1" : "0"}">
+                  <span class="pv-person-avatar">
+                    ${av ? `<img src="${esc(av)}" alt="${esc(m.name)}" loading="lazy" />` : esc(m.name.slice(0, 2).toUpperCase())}
+                  </span>
+                  <span class="pv-person-copy">
+                    <span class="pv-person-name">${esc(m.full)}</span>
+                    <span class="pv-person-role">${esc(m.role)}</span>
+                  </span>
+                </button>`;
+            })
+            .join("")}
+        </div>
+      </div>`;
+  }
+
+  function buildCompendiumTabHtml(sd) {
+    const allWeps = weaponCatalog(sd);
+    const wepDisc = allWeps.filter((w) => w.discovered !== false).length;
+    const allVehs = sd.vehicles?.items || [];
+    const vehDisc = allVehs.filter((v) => v.discovered).length;
+    const vehTot = sd.vehicles?.compendium_total || allVehs.length;
+    const allAnimals = sd.animals?.items || [];
+    const aniDisc = allAnimals.filter((a) => a.discovered).length;
+    const aniTot = sd.animals?.catalog_total || allAnimals.length;
+    const colFound = sd.collectibles?.found_count || 0;
+    const peopleCnt = sd.compendium_summary?.people?.discovered || (sd.compendium_summary?.people?.names || []).length;
+    const peopleLabel = isZh() ? "人物" : "People";
+
+    const subPills = [
+      { id: "weapons", label: t("progress.tab_weapons"), meta: `${wepDisc}/${allWeps.length}` },
+      { id: "vehicles", label: t("progress.tab_vehicles"), meta: `${vehDisc}/${vehTot}` },
+      { id: "animals", label: t("progress.tab_animals"), meta: `${aniDisc}/${aniTot}` },
+      { id: "collectibles", label: t("progress.tab_collectibles"), meta: `${colFound}` },
+      ...(peopleCnt > 0 ? [{ id: "people", label: peopleLabel, meta: `${peopleCnt}` }] : []),
+    ];
+
+    const switcherHtml = `
+      <div class="pv-sub-ribbon" role="tablist">
+        ${subPills
+          .map(
+            (p) => `
+            <button type="button" role="tab" aria-selected="${compendiumSub === p.id}" class="pv-inline-tab ${compendiumSub === p.id ? "active" : ""}" data-comp-sub="${p.id}">
+              ${esc(p.label)} <span class="tabular-num">${esc(p.meta)}</span>
+            </button>`
+          )
+          .join("")}
+      </div>`;
+
+    let bodyHtml = "";
+    if (compendiumSub === "weapons") {
+      bodyHtml = buildWeaponsTabHtml(sd);
+    } else if (compendiumSub === "vehicles") {
+      currentVehSnapshot = filterVehicles(sd.vehicles?.items || []);
+      bodyHtml = buildVehiclesTabHtml(sd);
+    } else if (compendiumSub === "animals") {
+      wildlifeSub = "animals";
+      bodyHtml = buildWildlifeTabHtml(sd);
+    } else if (compendiumSub === "collectibles") {
+      wildlifeSub = "collectibles";
+      bodyHtml = buildWildlifeTabHtml(sd);
+    } else {
+      bodyHtml = `<section class="pv-section">${renderPeopleHtml(sd)}</section>`;
+    }
+
+    return `${switcherHtml}${bodyHtml}`;
+  }
+
+  /* ---------------- Unified Tasks Tab (Missions / Trophy Goals) ---------------- */
+
+  function buildTasksTabHtml(sd) {
+    if (!sd) return buildGoalsTabHtml(true);
+    const misCount = (sd.missions?.items || []).length;
+    const goalCount = (progressData?.trackers || []).length;
+    if (tasksSub !== "missions" && tasksSub !== "goals") tasksSub = "missions";
+    const subPills = [
+      { id: "missions", label: t("progress.tab_missions"), meta: `${misCount}` },
+      { id: "goals", label: t("progress.tab_goals"), meta: `${goalCount}` },
+    ];
+    const switcherHtml = `
+      <div class="pv-sub-ribbon" role="tablist">
+        ${subPills
+          .map(
+            (p) => `
+            <button type="button" role="tab" aria-selected="${tasksSub === p.id}" class="pv-inline-tab ${tasksSub === p.id ? "active" : ""}" data-tasks-sub="${p.id}">
+              ${esc(p.label)} <span class="tabular-num">${esc(p.meta)}</span>
+            </button>`
+          )
+          .join("")}
+      </div>`;
+
+    const bodyHtml = tasksSub === "missions" ? buildMissionsTabHtml(sd) : buildGoalsTabHtml(false);
+    return `${switcherHtml}${bodyHtml}`;
+  }
+
+  /* ---------------- Tab 4: Unified Challenges & Cheats Hub ---------------- */
+
+  const DPAD_ARROW = { UP: "↑", DOWN: "↓", LEFT: "←", RIGHT: "→" };
+
+  function filterCheats(items) {
+    const q = cheatQuery.trim().toLowerCase();
+    return items.filter((c) => {
+      if (cheatOnlyUnlocked && !c.unlocked) return false;
+      if (cheatCat !== "all" && c.category !== cheatCat) return false;
+      if (q) {
+        const hay = `${c.name || ""} ${c.name_zh || ""} ${c.effect || ""} ${c.effect_zh || ""} ${c.unlock || ""} ${c.unlock_zh || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderChallengesListHtml(chData) {
+    const zh = isZh();
+    const cats = chData?.categories || [];
+    const totalDone = Number(chData?.completed || 0);
+    const totalAll = Number(chData?.total || 80);
+    const totalTodo = Math.max(0, totalAll - totalDone);
+
+    const filterBar = `
+      <div class="pv-ch-grand-banner">
+        <strong class="tabular-num">${totalDone} / ${totalAll} (${esc(fmtPct(chData?.pct || 0))})</strong>
+        <span>${esc(t("progress.challenges_grand_reward"))}</span>
+      </div>
+      <div class="pv-cheat-cat-bar" role="group">
+        <button type="button" class="pv-inline-tab ${challengeStatusFilter === "all" ? "active" : ""}" data-ch-filter="all">${esc(t("progress.ch_filter_all"))} <span class="tabular-num">${totalAll}</span></button>
+        <button type="button" class="pv-inline-tab ${challengeStatusFilter === "todo" ? "active" : ""}" data-ch-filter="todo">${esc(t("progress.ch_filter_todo"))} <span class="tabular-num">${totalTodo}</span></button>
+        <button type="button" class="pv-inline-tab ${challengeStatusFilter === "done" ? "active" : ""}" data-ch-filter="done">${esc(t("progress.ch_filter_done"))} <span class="tabular-num">${totalDone}</span></button>
+      </div>`;
+
+    const cardsHtml = cats
+      .map((cat) => {
+        const done = Number(cat.completed || 0);
+        const total = Number(cat.total || 10);
+        const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
+        const r5Done = done >= 5;
+        const r10Done = done >= total && total > 0;
+        const items = (cat.items || []).filter((it) => {
+          if (challengeStatusFilter === "done") return Boolean(it.done);
+          if (challengeStatusFilter === "todo") return !it.done;
+          return true;
+        });
+        if (!items.length && challengeStatusFilter !== "all") return "";
+        const openAttr = challengeStatusFilter === "done" || done > 0 ? "open" : "";
+        const nextGapHtml = !r5Done && cat.reward_5
+          ? `<span class="pv-ch-next-gap">${esc(zh ? `距 5/10 奖励还差 ${5 - done} 项` : `${5 - done} to 5/10 reward`)}</span>`
+          : !r10Done && cat.reward_10
+          ? `<span class="pv-ch-next-gap">${esc(zh ? `距 10/10 奖励还差 ${total - done} 项` : `${total - done} to 10/10 reward`)}</span>`
+          : "";
+        return `
+          <details class="pv-ch-accordion" ${openAttr}>
+            <summary class="pv-ch-acc-head">
+              <div class="pv-ch-card-head">
+                <h4>${esc(t(`progress.ch_${cat.id}`))}</h4>
+                <div class="pv-ch-head-right">
+                  ${nextGapHtml}
+                  <strong class="tabular-num">${done} / ${total}</strong>
+                </div>
+              </div>
+              <div class="pv-line-track xs"><div class="pv-line-fill amber" style="width:${pct}%"></div></div>
+              ${
+                cat.reward_5 || cat.reward_10
+                  ? `<div class="pv-ch-rewards">
+                       ${cat.reward_5 ? `<span class="pv-ch-reward-item ${r5Done ? "done" : ""}">${r5Done ? "✓" : "○"} ${esc(t("progress.challenges_reward_5"))}: <strong>${esc(cat.reward_5)}</strong></span>` : ""}
+                       ${cat.reward_10 ? `<span class="pv-ch-reward-item ${r10Done ? "done" : ""}">${r10Done ? "✓" : "○"} ${esc(t("progress.challenges_reward_10"))}: <strong>${esc(cat.reward_10)}</strong></span>` : ""}
+                     </div>`
+                  : ""
+              }
+            </summary>
+            <ul class="pv-ch-checklist">
+              ${items
+                .map((it) => {
+                  const title = zh && it.title_zh ? it.title_zh : (it.title || `#${it.slot}`);
+                  const enSub = zh && it.title_zh && it.title && it.title !== it.title_zh ? it.title : "";
+                  const detail = zh && it.detail_zh ? it.detail_zh : (it.detail || "");
+                  return `
+                    <li class="pv-ch-row ${it.done ? "done" : ""}">
+                      <span class="pv-ch-check" aria-hidden="true">${it.done ? uiIcons.check : it.slot}</span>
+                      <div class="pv-ch-row-copy">
+                        <div class="pv-ch-row-title">
+                          <strong>${esc(title)}</strong>
+                          ${enSub ? `<span class="pv-cheat-en">${esc(enSub)}</span>` : ""}
+                        </div>
+                        ${detail ? `<p class="pv-ch-row-desc">${esc(detail)}</p>` : ""}
+                      </div>
+                    </li>`;
+                })
+                .join("")}
+            </ul>
+          </details>`;
+      })
+      .join("");
+
+    return `${filterBar}<div class="pv-ch-acc-list">${cardsHtml || `<div class="pv-empty-block"><p>${esc(t("progress.empty_filter"))}</p></div>`}</div>`;
+  }
+
+  function renderCheatsResultsHtml(items) {
+    const zh = isZh();
+    if (!items.length) {
+      return `<div class="pv-empty-block"><p>${esc(t("progress.cheat_empty"))}</p></div>`;
+    }
+    return `
+      <div class="pv-cheat-list">
+        ${items
+          .map((c) => {
+            const displayName = zh && c.name_zh ? c.name_zh : c.name;
+            const subName = zh && c.name_zh && c.name_zh !== c.name ? c.name : "";
+            const displayEffect = zh && c.effect_zh ? c.effect_zh : c.effect;
+            const displayUnlock = zh && c.unlock_zh ? c.unlock_zh : c.unlock;
+            const keysHtml = (c.buttons || [])
+              .map((b) => `<kbd class="pv-dpad-key" aria-label="${esc(b)}">${DPAD_ARROW[b] || esc(b)}</kbd>`)
+              .join("");
+            return `
+              <article class="pv-cheat-card ${c.unlocked ? "unlocked" : ""}">
+                <div class="pv-cheat-head">
+                  <div class="pv-cheat-title-wrap">
+                    <strong class="pv-cheat-name">${esc(displayName)}</strong>
+                    ${subName ? `<span class="pv-cheat-en">${esc(subName)}</span>` : ""}
+                    <span class="pv-cheat-cat-tag">${esc(t(`progress.cheat_cat_${c.category}`))}</span>
+                  </div>
+                  <span class="pv-cheat-badge ${c.unlocked ? "unlocked" : ""}">${esc(t(c.unlocked ? "progress.cheat_unlocked" : "progress.cheat_locked"))}</span>
+                </div>
+                <p class="pv-cheat-effect">${esc(displayEffect)}</p>
+                <div class="pv-cheat-unlock">
+                  <span>${esc(t("progress.cheat_unlock_label"))}:</span>
+                  <span>${esc(displayUnlock)}</span>
+                </div>
+                <div class="pv-cheat-input-row">
+                  <span class="pv-cheat-prefix">${esc(t("progress.cheat_input_prefix"))}</span>
+                  <div class="pv-dpad-seq">${keysHtml}</div>
+                </div>
+              </article>`;
+          })
+          .join("")}
+      </div>`;
+  }
+
+  function buildCheatsTabHtml(sd) {
+    const chData = sd.challenges || {};
+    const allCheats = chData.cheats || [];
+    const isCheats = cheatsHubSub === "cheats";
+    const shownCheats = isCheats ? filterCheats(allCheats) : [];
+
+    const switcherHtml = `
+      <div class="pv-sub-ribbon" role="tablist">
+        <button type="button" role="tab" aria-selected="${!isCheats}" class="pv-inline-tab ${!isCheats ? "active" : ""}" data-cheats-hub-sub="challenges">
+          ${esc(t("progress.tab_challenges"))} <span class="tabular-num">${chData.completed || 0}/${chData.total || 80}</span>
+        </button>
+        <button type="button" role="tab" aria-selected="${isCheats}" class="pv-inline-tab ${isCheats ? "active" : ""}" data-cheats-hub-sub="cheats">
+          ${esc(t("progress.challenges_sub_cheats"))} <span class="tabular-num">${chData.cheats_unlocked || 0}/${chData.cheats_total || allCheats.length}</span>
+        </button>
+      </div>`;
+
+    if (!isCheats) {
+      return `${switcherHtml}<section class="pv-section">${renderChallengesListHtml(chData)}</section>`;
+    }
+
+    return `
+      ${switcherHtml}
+      <section class="pv-section">
+        ${buildActionBarHtml({
+          leftHtml: `<span class="pv-bar-title">${esc(t("progress.challenges_sub_cheats"))}</span><span class="pv-bar-count tabular-num" id="pv-result-count">${chData.cheats_unlocked || 0} / ${chData.cheats_total || allCheats.length}</span>`,
+          searchId: "pv-cheat-search",
+          searchValue: cheatQuery,
+          searchPlaceholder: t("progress.cheat_search"),
+          showFilter: false,
+        })}
+        <div class="pv-cheat-guide">
+          <div class="pv-cheat-guide-head">
+            <strong>${esc(t("progress.cheats_guide_title"))}</strong>
+            <span class="pv-cheat-story-pill ${chData.story_cheats_enabled ? "open" : ""}">
+              ${esc(t(chData.story_cheats_enabled ? "progress.cheats_story_open" : "progress.cheats_story_locked"))}
+            </span>
+          </div>
+          <p>${esc(t("progress.cheats_how_step1"))}</p>
+          <p>${esc(t("progress.cheats_how_step2"))}</p>
+          <p class="pv-cheat-guide-warn">${esc(t("progress.cheats_how_warn"))}</p>
+        </div>
+        <div class="pv-cheat-cat-bar" role="group">
+          ${["all", "player", "vehicles", "world", "filters"]
+            .map((cid) => {
+              const cnt = cid === "all" ? allCheats.length : allCheats.filter((x) => x.category === cid).length;
+              return `<button type="button" class="pv-inline-tab ${cheatCat === cid ? "active" : ""}" data-cheat-cat="${cid}">
+                ${esc(t(`progress.cheat_cat_${cid}`))} <span class="tabular-num">${cnt}</span>
+              </button>`;
+            })
+            .join("")}
+          <button type="button" class="pv-inline-tab ${cheatOnlyUnlocked ? "active" : ""}" id="btn-pv-cheat-unlocked">
+            ${esc(t("progress.cheat_only_unlocked"))}
+          </button>
+        </div>
+        <div id="pv-tab-results">${renderCheatsResultsHtml(shownCheats)}</div>
       </section>`;
   }
 
@@ -1764,11 +2812,16 @@ export function createProgressView({
          </div>`
       : "";
 
+    const trophyGuideLink =
+      currentTitleId === "PPSA38500"
+        ? `<a class="pv-ext-link compact" href="https://www.powerpyx.com/gta-6-grand-theft-auto-vi-trophy-guide-roadmap/" target="_blank" rel="noopener noreferrer">${esc(isZh() ? "PowerPyx 白金攻略 ↗" : "PowerPyx Guide ↗")}</a>`
+        : "";
+
     return `
       <section class="pv-section">
         ${heroFallback}
         ${buildActionBarHtml({
-          leftHtml: `<span class="pv-bar-title">${esc(t("progress.tab_goals"))}</span><span class="pv-bar-count tabular-num" id="pv-result-count">${shown.length} / ${allTrackers.length}</span>`,
+          leftHtml: `<span class="pv-bar-count tabular-num" id="pv-result-count">${shown.length} / ${allTrackers.length}</span>${trophyGuideLink}`,
           searchId: "pv-search-input",
           searchValue: searchQuery,
           searchPlaceholder: t("progress.search_placeholder"),
@@ -1785,24 +2838,24 @@ export function createProgressView({
   let currentVehSnapshot = [];
 
   function bindListInteractions(sd) {
-    const curTab = effectiveTab();
+    const scope = activeFilterScope();
     const mount = containerEl?.querySelector("#pv-tab-results");
     if (!mount) return;
 
     mount.querySelector("#btn-pv-empty-reset")?.addEventListener("click", () => {
-      if (curTab === "weapons") {
+      if (scope === "weapons") {
         weaponCat = "all";
         weaponStatus = "all";
         weaponQuery = "";
-      } else if (curTab === "vehicles") {
+      } else if (scope === "vehicles") {
         vehPageFilter = "all";
         vehStatus = "all";
         vehQuery = "";
-      } else if (curTab === "wildlife") {
+      } else if (scope === "wildlife") {
         animalCat = "all";
         animalStatus = "all";
         animalQuery = "";
-      } else if (curTab === "goals") {
+      } else if (scope === "goals") {
         selectedCat = "all";
         statusFilter = "all";
         searchQuery = "";
@@ -1811,23 +2864,36 @@ export function createProgressView({
       renderTabSection();
     });
 
-    if (curTab === "weapons" && sd) {
-      const byId = new Map(weaponCatalog(sd).map((w) => [w.id, w]));
+    if (scope === "weapons" && sd) {
+      const visibleWeps = [...filterWeapons(weaponCatalog(sd)), ...filterWeapons(sd.weapon_reference_variants || [])];
+      const byId = new Map(visibleWeps.map((w, i) => [w.id, { w, i }]));
+      const openAt = (w, i) => openWeaponDossier(w, Boolean(w.reference_only), makeDossierNav(visibleWeps, i, openAt));
       mount.querySelectorAll("[data-open-weapon]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const w = byId.get(btn.dataset.openWeapon);
-          if (w) openWeaponDossier(w);
+          const hit = byId.get(btn.dataset.openWeapon);
+          if (hit) openAt(hit.w, hit.i);
         });
       });
-    } else if (curTab === "vehicles") {
+    } else if (scope === "vehicles") {
+      const openAt = (v, i) => openVehicleDossier(v, false, makeDossierNav(currentVehSnapshot, i, openAt));
       mount.querySelectorAll("[data-open-veh]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const idx = Number(btn.dataset.openVeh);
           const v = currentVehSnapshot[idx];
-          if (v) openVehicleDossier(v);
+          if (v) openAt(v, idx);
         });
       });
-    } else if (curTab === "goals") {
+    } else if (scope === "wildlife" && sd) {
+      const visibleAnis = filterAnimals(sd.animals?.items || []);
+      const byKey = new Map(visibleAnis.map((a, i) => [String(a.id || a.name), { a, i }]));
+      const openAt = (a, i) => openAnimalDossier(a, false, makeDossierNav(visibleAnis, i, openAt));
+      mount.querySelectorAll("[data-open-animal]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const hit = byKey.get(btn.dataset.openAnimal);
+          if (hit) openAt(hit.a, hit.i);
+        });
+      });
+    } else if (scope === "goals") {
       const byTid = new Map((progressData?.trackers || []).map((x) => [x.trophy_id, x]));
       mount.querySelectorAll("[data-open-tracker]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1839,31 +2905,35 @@ export function createProgressView({
   }
 
   function updateActiveListInPlace() {
-    const curTab = effectiveTab();
+    const scope = activeFilterScope();
     const { save } = getActiveSave();
     const sd = save?.save_detail || null;
     const mount = containerEl?.querySelector("#pv-tab-results");
     const cntEl = containerEl?.querySelector("#pv-result-count");
     if (!mount) return;
 
-    if (curTab === "weapons" && sd) {
+    if (scope === "weapons" && sd) {
       const items = filterWeapons(weaponCatalog(sd));
-      mount.innerHTML = renderWeaponsResultsHtml(items);
-    } else if (curTab === "vehicles" && sd) {
+      const refItems = filterWeapons(sd.weapon_reference_variants || []);
+      mount.innerHTML = renderWeaponsResultsHtml(items, refItems);
+    } else if (scope === "vehicles" && sd) {
       const all = sd.vehicles?.items || [];
       currentVehSnapshot = filterVehicles(all);
       mount.innerHTML = renderVehiclesResultsHtml(currentVehSnapshot);
-    } else if (curTab === "wildlife" && sd) {
+    } else if (scope === "wildlife" && sd) {
       const all = sd.animals?.items || [];
       const items = filterAnimals(all);
       mount.innerHTML = renderAnimalsResultsHtml(items);
-    } else if (curTab === "missions" && sd) {
+    } else if (scope === "missions" && sd) {
       const q = missionQuery.trim().toLowerCase();
       const all = sd.missions?.items || [];
       const items = q ? all.filter((m) => m.title.toLowerCase().includes(q)) : all;
       mount.innerHTML = renderMissionsResultsHtml(items);
       if (cntEl) cntEl.textContent = String(items.length);
-    } else if (curTab === "goals") {
+    } else if (scope === "cheats" && sd) {
+      const items = filterCheats(sd.challenges?.cheats || []);
+      mount.innerHTML = renderCheatsResultsHtml(items);
+    } else if (scope === "goals") {
       const all = progressData?.trackers || [];
       const items = filterTrackers(all);
       mount.innerHTML = renderGoalsResultsHtml(items);
@@ -1882,15 +2952,12 @@ export function createProgressView({
     let html = "";
     if (sd && curTab === "overview") {
       html = buildOverviewTabHtml(sd);
-    } else if (sd && curTab === "weapons") {
-      html = buildWeaponsTabHtml(sd);
-    } else if (sd && curTab === "vehicles") {
-      currentVehSnapshot = filterVehicles(sd.vehicles?.items || []);
-      html = buildVehiclesTabHtml(sd);
-    } else if (sd && curTab === "wildlife") {
-      html = buildWildlifeTabHtml(sd);
-    } else if (sd && curTab === "missions") {
-      html = buildMissionsTabHtml(sd);
+    } else if (sd && curTab === "compendium") {
+      html = buildCompendiumTabHtml(sd);
+    } else if (sd && curTab === "tasks") {
+      html = buildTasksTabHtml(sd);
+    } else if (sd && curTab === "cheats") {
+      html = buildCheatsTabHtml(sd);
     } else {
       html = buildGoalsTabHtml(!sd);
     }
@@ -1900,12 +2967,91 @@ export function createProgressView({
   }
 
   function bindTabSectionEvents(sd) {
-    const curTab = effectiveTab();
+    const scope = activeFilterScope();
     const g = progressData?.game || {};
     // Overview interactions
     containerEl?.querySelector("#btn-kpi-trophies")?.addEventListener("click", () => {
       closeMoreMenu();
       if (g.trophy_set_id) navigateToTrophySet(g.trophy_set_id);
+    });
+    const jumpTab = (nextTab, nextSub = null) => {
+      activeTab = nextTab;
+      if (nextTab === "compendium" && nextSub) compendiumSub = nextSub;
+      if (nextTab === "tasks" && nextSub) tasksSub = nextSub;
+      mobileSearchOpen = false;
+      onRouteChange?.(getRouteFragment());
+      render();
+    };
+    containerEl?.querySelector("#btn-kpi-compendium")?.addEventListener("click", () => jumpTab("compendium"));
+    containerEl?.querySelector("#btn-kpi-challenges")?.addEventListener("click", () => {
+      cheatsHubSub = "challenges";
+      jumpTab("cheats");
+    });
+    containerEl?.querySelector("#btn-pv-goto-goals")?.addEventListener("click", () => jumpTab("tasks", "goals"));
+
+    const byTid = new Map((progressData?.trackers || []).map((x) => [x.trophy_id, x]));
+    containerEl?.querySelectorAll("[data-open-nextup]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tr = byTid.get(Number(btn.dataset.openNextup));
+        if (tr) openTrackerDossier(tr);
+      });
+    });
+
+    const personBtns = [...(containerEl?.querySelectorAll("[data-open-person]") || [])];
+    const personMetas = personBtns.map((b) => getPersonMeta(b.dataset.openPerson, b.dataset.personGear === "1"));
+    const openPersonAt = (m, i) => openPersonDossier(m, sd, makeDossierNav(personMetas, i, openPersonAt));
+    personBtns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => {
+        if (personMetas[idx]) openPersonAt(personMetas[idx], idx);
+      });
+    });
+
+    // Compendium & Tasks sub-ribbon switchers
+    containerEl?.querySelectorAll("[data-comp-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.compSub || "weapons";
+        if (next === compendiumSub) return;
+        compendiumSub = next;
+        mobileSearchOpen = false;
+        document.body.classList.remove("pv-sub-hidden");
+        renderTabSection();
+      });
+    });
+    containerEl?.querySelectorAll("[data-tasks-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.tasksSub || "missions";
+        if (next === tasksSub) return;
+        tasksSub = next;
+        mobileSearchOpen = false;
+        renderTabSection();
+      });
+    });
+    containerEl?.querySelectorAll("[data-cheats-hub-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.cheatsHubSub || "challenges";
+        if (next === cheatsHubSub) return;
+        cheatsHubSub = next;
+        mobileSearchOpen = false;
+        renderTabSection();
+      });
+    });
+    containerEl?.querySelectorAll("[data-ch-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        challengeStatusFilter = btn.dataset.chFilter || "all";
+        renderTabSection();
+      });
+    });
+
+    // Cheats category & unlocked-only filters
+    containerEl?.querySelectorAll("[data-cheat-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        cheatCat = btn.dataset.cheatCat || "all";
+        renderTabSection();
+      });
+    });
+    containerEl?.querySelector("#btn-pv-cheat-unlocked")?.addEventListener("click", () => {
+      cheatOnlyUnlocked = !cheatOnlyUnlocked;
+      renderTabSection();
     });
     containerEl?.querySelector("#btn-pv-toggle-ledger")?.addEventListener("click", () => {
       ledgerExpanded = !ledgerExpanded;
@@ -1946,26 +3092,27 @@ export function createProgressView({
     });
     containerEl?.querySelector("#btn-pv-close-search")?.addEventListener("click", () => {
       mobileSearchOpen = false;
-      if (curTab === "weapons") weaponQuery = "";
-      else if (curTab === "vehicles") vehQuery = "";
-      else if (curTab === "wildlife") animalQuery = "";
-      else if (curTab === "missions") missionQuery = "";
-      else if (curTab === "goals") searchQuery = "";
+      if (scope === "weapons") weaponQuery = "";
+      else if (scope === "vehicles") vehQuery = "";
+      else if (scope === "wildlife") animalQuery = "";
+      else if (scope === "missions") missionQuery = "";
+      else if (scope === "cheats") cheatQuery = "";
+      else if (scope === "goals") searchQuery = "";
       renderTabSection();
     });
 
     // Active filter quick-clear chip
     containerEl?.querySelector("#btn-pv-clear-filter")?.addEventListener("click", () => {
-      if (curTab === "weapons") {
+      if (scope === "weapons") {
         weaponCat = "all";
         weaponStatus = "all";
-      } else if (curTab === "vehicles") {
+      } else if (scope === "vehicles") {
         vehPageFilter = "all";
         vehStatus = "all";
-      } else if (curTab === "wildlife") {
+      } else if (scope === "wildlife") {
         animalCat = "all";
         animalStatus = "all";
-      } else if (curTab === "goals") {
+      } else if (scope === "goals") {
         selectedCat = "all";
         statusFilter = "all";
         onRouteChange?.(getRouteFragment());
@@ -1975,7 +3122,7 @@ export function createProgressView({
 
     // Filter sheet button
     containerEl?.querySelector("#btn-pv-open-filter")?.addEventListener("click", () => {
-      openFilterSheet(curTab, sd);
+      openFilterSheet(scope, sd);
     });
 
     // Search input live filtering (updates results in-place without losing focus)
@@ -1984,6 +3131,7 @@ export function createProgressView({
       ["#pv-veh-search", (val) => { vehQuery = val; }],
       ["#pv-animal-search", (val) => { animalQuery = val; }],
       ["#pv-mission-search", (val) => { missionQuery = val; }],
+      ["#pv-cheat-search", (val) => { cheatQuery = val; }],
       ["#pv-search-input", (val) => { searchQuery = val; }],
     ];
     for (const [sel, setter] of searchMap) {
@@ -2012,14 +3160,12 @@ export function createProgressView({
 
     let tabsHtml = "";
     if (sd) {
-      const hasWildlife = Boolean((sd.animals?.items || []).length || (sd.collectibles?.categories || []).length);
+      const hasCheats = Boolean((sd.challenges?.cheats || []).length);
       const tabs = [
         { id: "overview", label: t("progress.tab_overview") },
-        { id: "weapons", label: t("progress.tab_weapons") },
-        { id: "vehicles", label: t("progress.tab_vehicles") },
-        ...(hasWildlife ? [{ id: "wildlife", label: t("progress.tab_wildlife") }] : []),
-        { id: "missions", label: t("progress.tab_missions") },
-        { id: "goals", label: t("progress.tab_goals") },
+        { id: "compendium", label: t("progress.tab_compendium") },
+        { id: "tasks", label: t("progress.tab_tasks") },
+        ...(hasCheats ? [{ id: "cheats", label: t("progress.tab_cheats") }] : []),
       ];
       tabsHtml = `
         <nav class="pv-nav-tabs" role="tablist" aria-label="${esc(g.name)}">
@@ -2037,6 +3183,22 @@ export function createProgressView({
       tabsHtml = `<span class="pv-nav-game-title">${esc(g.name)}</span>`;
     }
 
+    const gta6Tone = loadGta6Tone();
+    if (isGta6) {
+      document.body.classList.add("is-gta6-theme");
+      document.body.dataset.gta6Tone = gta6Tone;
+    } else {
+      document.body.classList.remove("is-gta6-theme");
+      delete document.body.dataset.gta6Tone;
+    }
+    const toneTitle = isZh()
+      ? gta6Tone === "dusk"
+        ? "切换为迈阿密暖昼（浅色）"
+        : "切换为罪恶城黄昏（深色）"
+      : gta6Tone === "dusk"
+      ? "Switch to Vice Daylight (Light)"
+      : "Switch to Vice Dusk (Dark)";
+
     containerEl.innerHTML = `
       <div class="progress-view ${isGta6 ? "theme-gta6" : "theme-generic"}">
         <div class="pv-nav-bar">
@@ -2046,6 +3208,14 @@ export function createProgressView({
           </button>
           <div class="pv-nav-center">${tabsHtml}</div>
           <div class="pv-more-anchor" id="pv-more-anchor">
+            ${
+              isGta6
+                ? `<button type="button" class="pv-icon-action pv-tone-toggle" id="btn-pv-gta6-tone"
+                           title="${esc(toneTitle)}" aria-label="${esc(toneTitle)}">
+                     ${gta6Tone === "dusk" ? SUN_ICON : MOON_ICON}
+                   </button>`
+                : ""
+            }
             <button type="button" class="pv-icon-action ${isHistory || spoilerShield ? "has-dot" : ""}" id="btn-pv-more"
                     aria-label="${esc(t("progress.more_menu"))}" aria-expanded="${moreMenuOpen ? "true" : "false"}">
               ${uiIcons.more}
@@ -2077,6 +3247,25 @@ export function createProgressView({
       ledgerExpanded = false;
       gangExpanded = false;
       render();
+    });
+
+    containerEl.querySelector("#btn-pv-gta6-tone")?.addEventListener("click", () => {
+      const next = loadGta6Tone() === "dusk" ? "daylight" : "dusk";
+      saveGta6Tone(next);
+      document.body.dataset.gta6Tone = next;
+      const btn = containerEl.querySelector("#btn-pv-gta6-tone");
+      if (btn) {
+        const nextTitle = isZh()
+          ? next === "dusk"
+            ? "切换为迈阿密暖昼（浅色）"
+            : "切换为罪恶城黄昏（深色）"
+          : next === "dusk"
+          ? "Switch to Vice Daylight (Light)"
+          : "Switch to Vice Dusk (Dark)";
+        btn.innerHTML = next === "dusk" ? SUN_ICON : MOON_ICON;
+        btn.title = nextTitle;
+        btn.setAttribute("aria-label", nextTitle);
+      }
     });
 
     containerEl.querySelector("#btn-pv-more")?.addEventListener("click", (e) => {
@@ -2121,9 +3310,54 @@ export function createProgressView({
     if (notifyRoute) onRouteChange?.(getRouteFragment());
   }
 
+  let subScrollBound = false;
+  let lastSubScrollY = 0;
+  let subScrollRaf = false;
+
+  function ensureSubScrollBound() {
+    if (subScrollBound) return;
+    subScrollBound = true;
+    lastSubScrollY = window.scrollY || 0;
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (subScrollRaf) return;
+        subScrollRaf = true;
+        window.requestAnimationFrame(() => {
+          subScrollRaf = false;
+          if (!document.body.classList.contains("is-progress-view")) {
+            document.body.classList.remove("pv-sub-hidden");
+            return;
+          }
+          const y = Math.max(0, window.scrollY || 0);
+          const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          if (maxScroll > 0 && y >= maxScroll - 8) {
+            lastSubScrollY = y;
+            return;
+          }
+          const dy = y - lastSubScrollY;
+          if (y <= 40) {
+            document.body.classList.remove("pv-sub-hidden");
+            lastSubScrollY = y;
+          } else if (dy > 10 && y > 80) {
+            document.body.classList.add("pv-sub-hidden");
+            lastSubScrollY = y;
+          } else if (dy < -8) {
+            document.body.classList.remove("pv-sub-hidden");
+            lastSubScrollY = y;
+          }
+        });
+      },
+      { passive: true }
+    );
+  }
+
   async function mount(el, opts = {}) {
     closeMoreMenu();
     closeOverlayDrawer();
+    document.body.classList.remove("pv-sub-hidden");
+    ensureSubScrollBound();
+    ensureDesktopKeysBound();
     containerEl = el;
     const nextTid = String(opts.titleId || currentTitleId || "").trim();
     if (nextTid && nextTid !== currentTitleId) {
@@ -2147,19 +3381,23 @@ export function createProgressView({
       ledgerExpanded = false;
       gangExpanded = false;
       selectedSaveId = null;
-      if (opts.tab && VALID_TABS.has(opts.tab)) {
-        activeTab = opts.tab;
+      if (opts.tab) {
+        applyLegacyTab(opts.tab);
       } else if (selectedCat !== "all" || statusFilter !== "all") {
-        activeTab = "goals";
+        activeTab = "tasks";
+        tasksSub = "goals";
       } else {
         activeTab = "overview";
       }
     } else {
-      if (opts.tab && VALID_TABS.has(opts.tab)) activeTab = opts.tab;
+      if (opts.tab) applyLegacyTab(opts.tab);
       if (opts.cat !== undefined) selectedCat = opts.cat || "all";
       if (opts.status !== undefined) statusFilter = opts.status || "all";
     }
     await loadData(false);
+    if (progressData?.profile === "gta6") {
+      ensureWikiLoaded(currentTitleId);
+    }
   }
 
   async function refresh() {

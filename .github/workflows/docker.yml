@@ -40,6 +40,9 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
 
+      - name: Fetch GTA VI compendium image assets into bundle
+        run: python3 scripts/fetch_gta6_assets.py --out backend/bundled_game_assets/PPSA38500
+
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
         with:

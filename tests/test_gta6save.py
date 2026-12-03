@@ -447,7 +447,8 @@ class TestGta6SaveParser(unittest.TestCase):
         self.assertEqual([item["name"] for item in variants if item["discovered"]], ["Kingfishers W-22"])
         categories = {item["category"]: item for item in summary["collectibles"]["categories"]}
         self.assertEqual(set(categories), {"magazines", "gold doubloons", "collectible cards"})
-        self.assertEqual(summary["collectibles"]["total_count"], 4)
+        self.assertEqual(summary["collectibles"]["total_count"], 3)
+        self.assertEqual(summary["collectibles"]["raw_total_count"], 4)
         self.assertEqual(categories["gold doubloons"]["total"], 2)
         self.assertEqual(categories["gold doubloons"]["found"], 1)
         self.assertEqual([item["found"] for item in categories["gold doubloons"]["items"]], [True, False])

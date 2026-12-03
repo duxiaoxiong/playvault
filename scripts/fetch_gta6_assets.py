@@ -58,7 +58,8 @@ def main() -> int:
     args = ap.parse_args()
 
     out = Path(args.out)
-    for b in ("characters", "weapons", "vehicles"):
+    buckets = ("characters", "weapons", "vehicles", "animals", "collectibles")
+    for b in buckets:
         (out / b).mkdir(parents=True, exist_ok=True)
 
     tasks: list[tuple[str, Path]] = []
@@ -100,6 +101,42 @@ def main() -> int:
             if stem not in seen_weps:
                 tasks.append((nt_raw + p, out / "weapons" / fname))
 
+    print("==> Indexing xpbeats00-sudo/gta6-hq (character portraits, wildlife, weapons, collectible covers)...")
+    hq_paths = _github_tree("xpbeats00-sudo/gta6-hq")
+    hq_set = set(hq_paths)
+    hq_raw = "https://raw.githubusercontent.com/xpbeats00-sudo/gta6-hq/main/"
+    seen_hq_weps: set[str] = set()
+    for p in hq_paths:
+        if p.startswith("images/characters/") and p.lower().endswith((".jpg", ".jpeg", ".webp", ".png")):
+            fname = Path(p).name
+            tasks.append((hq_raw + p, out / "characters" / fname))
+        elif p.startswith("images/wildlife/") and p.lower().endswith((".jpg", ".jpeg", ".webp", ".png")):
+            fname = Path(p).name
+            tasks.append((hq_raw + p, out / "animals" / fname))
+        elif p.startswith("images/weapons/") and p.lower().endswith((".jpg", ".jpeg", ".webp", ".png")):
+            fname = Path(p).name
+            stem = Path(p).stem.lower()
+            # Keep existing save-garage/neon-tide art first; pull supplemental & gtabase variant art
+            if stem not in seen_weps and stem not in seen_hq_weps:
+                seen_hq_weps.add(stem)
+                tasks.append((hq_raw + p, out / "weapons" / fname))
+
+    collectible_covers = {
+        "ahol-street-art.svg": "images/map-icons/ahol-street-art.svg",
+        "cocaine-flamingos.webp": "images/map-icons/cocaine-flamingo.webp",
+        "collectible-cards.jpg": "images/collectibles/card-set-vice-city-flamingos.jpg",
+        "luxury-watches.svg": "images/map-icons/luxury-watch.svg",
+        "basketball-hoops.jpg": "images/activities/basketball-records.jpg",
+        "gold-doubloons.jpg": "images/collectibles/kenton-treasure-sets.jpg",
+        "magazines.webp": "images/map-icons/magazine.webp",
+        "magazine-styles.webp": "images/map-icons/magazine.webp",
+        "library-book-swaps.jpg": "images/collectibles/book-swap-key-lento.jpg",
+        "wyman-s-cars.jpg": "images/manual/guide/g100-vehicles-stored-vehicles.jpg",
+    }
+    for dest_name, src_rel in collectible_covers.items():
+        if src_rel in hq_set:
+            tasks.append((hq_raw + src_rel, out / "collectibles" / dest_name))
+
     print(f"==> Downloading {len(tasks)} image assets ({args.workers} workers)...")
     ok = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -108,14 +145,15 @@ def main() -> int:
             if fut.result():
                 ok += 1
 
-    counts = {b: len(list((out / b).iterdir())) for b in ("characters", "weapons", "vehicles")}
+    counts = {b: len(list((out / b).iterdir())) for b in buckets}
     print(f"==> Downloaded {ok}/{len(tasks)} assets: {counts}")
 
     if args.sync_nas:
         host, remote_dir = args.sync_nas.split(":", 1)
         print(f"==> Syncing to {host}:{remote_dir} ...")
         subprocess.run(["ssh", host, f"mkdir -p {remote_dir}"], check=True)
-        tar_cmd = f"COPYFILE_DISABLE=1 tar -C '{out}' -cf - characters weapons vehicles | ssh '{host}' 'tar -C \"{remote_dir}\" -xf -'"
+        tar_buckets = " ".join(buckets)
+        tar_cmd = f"COPYFILE_DISABLE=1 tar -C '{out}' -cf - {tar_buckets} | ssh '{host}' 'tar -C \"{remote_dir}\" -xf -'"
         subprocess.run(tar_cmd, shell=True, check=True)
         print("==> NAS asset pack synced!")
     return 0
