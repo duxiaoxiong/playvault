@@ -1010,12 +1010,57 @@ def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) 
     if chars_map:
         sd["character_avatars"] = chars_map
 
+    veh = sd.get("vehicles")
+    veh_img_by_name: dict[str, str] = {}
+    if isinstance(veh, dict):
+        for v in veh.get("items") or []:
+            if not isinstance(v, dict):
+                continue
+            model = str(v.get("model") or "").lower()
+            ckey = str(v.get("compendium_key") or "").lower()
+            vimg = vehs_map.get(model) or vehs_map.get(ckey) or vehs_map.get(_slugify_asset(v.get("name") or "")) or ""
+            v["image_url"] = vimg
+            if vimg:
+                if v.get("name"):
+                    veh_img_by_name[str(v["name"]).lower()] = vimg
+                if model:
+                    veh_img_by_name[model] = vimg
+
+    def _fav_veh_img(fv: dict) -> str:
+        m = str(fv.get("model") or "").lower()
+        n = str(fv.get("name") or "")
+        return (
+            vehs_map.get(m)
+            or veh_img_by_name.get(m)
+            or veh_img_by_name.get(n.lower())
+            or vehs_map.get(_slugify_asset(n))
+            or ""
+        )
+
     chars = sd.get("characters")
     if isinstance(chars, dict):
         for key in ("jason", "lucia"):
             c = chars.get(key)
             if isinstance(c, dict):
                 c["avatar_url"] = chars_map.get(key) or chars_map.get(f"{key}-avatar") or ""
+                fw = c.get("favorite_weapon")
+                if isinstance(fw, dict) and fw.get("name"):
+                    url, _ = _resolve_weapon_image({"name": fw["name"]}, weps_map)
+                    fw["image_url"] = url
+                fv = c.get("favorite_vehicle")
+                if isinstance(fv, dict) and fv.get("name"):
+                    fv["image_url"] = _fav_veh_img(fv)
+
+    favs = sd.get("favorites")
+    if isinstance(favs, dict):
+        fw = favs.get("weapon")
+        if isinstance(fw, dict) and fw.get("name"):
+            url, _ = _resolve_weapon_image({"name": fw["name"]}, weps_map)
+            fw["image_url"] = url
+        for vkey in ("vehicle", "land", "water", "air"):
+            fv = favs.get(vkey)
+            if isinstance(fv, dict) and fv.get("name"):
+                fv["image_url"] = _fav_veh_img(fv)
 
     for w in sd.get("weapons") or []:
         if not isinstance(w, dict):
@@ -1033,15 +1078,6 @@ def _attach_save_asset_urls(sd: dict | None, assets: dict[str, dict[str, str]]) 
                 w["image_kind"] = kind
 
     sd["weapon_reference_variants"] = _build_reference_weapons(sd, weps_map)
-
-    veh = sd.get("vehicles")
-    if isinstance(veh, dict):
-        for v in veh.get("items") or []:
-            if not isinstance(v, dict):
-                continue
-            model = str(v.get("model") or "").lower()
-            ckey = str(v.get("compendium_key") or "").lower()
-            v["image_url"] = vehs_map.get(model) or vehs_map.get(ckey) or vehs_map.get(_slugify_asset(v.get("name") or "")) or ""
 
     ani = sd.get("animals")
     if isinstance(ani, dict) and animals_map:

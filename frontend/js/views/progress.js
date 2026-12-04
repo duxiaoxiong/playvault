@@ -1,6 +1,7 @@
 /** Game Progress Hub view: crisp editorial GTA VI compendium (2-row chrome, unified Filter Sheet, tailored density) + universal PS5 goals. */
 
 import { api } from "../api.js";
+import { copyShareCardToClipboard, downloadShareCard, renderGta6ShareCard } from "../gta6_share_card.js";
 import { trophyGradeSvg, uiIcons } from "../icons.js";
 import { getResolvedLang, t } from "../i18n.js";
 import { pushOverlay, removeOverlay } from "../overlay.js";
@@ -36,6 +37,8 @@ function saveGta6Tone(tone) {
 
 const SUN_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
 const MOON_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+const SHARE_POSTER_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/></svg>`;
+const COPY_ICON = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
 
 function isZh() {
   return String(getResolvedLang() || "").toLowerCase().startsWith("zh");
@@ -317,6 +320,7 @@ export function createProgressView({
   let cheatOnlyUnlocked = false;
   let cheatQuery = "";
   let ledgerExpanded = false;
+  let overviewCharMode = "both"; // both | jason | lucia
 
   // UI chrome state
   let mobileSearchOpen = false;
@@ -477,8 +481,179 @@ export function createProgressView({
     activeDossierNav = null;
     removeOverlay("progress-dossier");
     removeOverlay("progress-filter");
+    removeOverlay("progress-share");
     const root = document.getElementById("drawer-root");
     if (root) root.innerHTML = "";
+  }
+
+  /* ---------------- GTA VI Share Poster Modal ---------------- */
+
+  function openShareCardModal(sd, initialMode = "duo") {
+    const root = document.getElementById("drawer-root");
+    if (!root || !sd) return;
+    closeMoreMenu();
+    const zh = isZh();
+    const { save: activeSave } = getActiveSave();
+    let mode = initialMode === "jason" || initialMode === "lucia" ? initialMode : "duo";
+    let theme = loadGta6Tone();
+    let hideMoney = false;
+    let currentCanvas = null;
+    let renderSeq = 0;
+
+    const playerName =
+      document.querySelector(".profile-pill .profile-name")?.textContent?.trim() ||
+      document.querySelector(".profile-pill")?.textContent?.trim().split(/\s+/)[0] ||
+      "";
+
+    const modeMeta = [
+      ["duo", zh ? "双人长图" : "Duo Poster"],
+      ["jason", zh ? "杰森·杜瓦" : "Jason"],
+      ["lucia", zh ? "露西娅·卡米诺斯" : "Lucia"],
+    ];
+
+    root.innerHTML = `
+      <div class="drawer-backdrop progress-dossier-backdrop theme-gta6 pv-share-backdrop" id="pv-share-backdrop">
+        <div class="pv-share-modal" role="dialog" aria-modal="true" aria-label="${esc(zh ? "生成 GTA VI 玩家档案海报" : "GTA VI Dossier Poster")}">
+          <div class="pv-share-head">
+            <div>
+              <h2 class="pv-share-title">${esc(zh ? "GTA VI 玩家档案海报" : "GTA VI Dossier Poster")}</h2>
+              <p class="pv-share-sub">${esc(zh ? "本地高清 Canvas 渲染，适合发论坛或朋友圈晒图" : "Local high-res PNG poster rendered offline")}</p>
+            </div>
+            <button type="button" class="icon-btn" id="btn-share-close" aria-label="${esc(t("common.close"))}">${uiIcons.close}</button>
+          </div>
+          <div class="pv-share-controls">
+            <div class="pv-share-seg" role="tablist" aria-label="${esc(zh ? "海报板式" : "Poster layout")}">
+              ${modeMeta
+                .map(
+                  ([id, label]) => `
+                <button type="button" role="tab" class="pv-share-seg-btn ${mode === id ? "active" : ""}" data-share-mode="${id}" aria-selected="${mode === id}">${esc(label)}</button>`
+                )
+                .join("")}
+            </div>
+            <div class="pv-share-opts">
+              <div class="pv-share-seg compact" role="group" aria-label="${esc(zh ? "海报主题" : "Poster theme")}">
+                <button type="button" class="pv-share-seg-btn ${theme === "dusk" ? "active" : ""}" data-share-theme="dusk">${esc(zh ? "丝绒梅紫" : "Dusk")}</button>
+                <button type="button" class="pv-share-seg-btn ${theme === "daylight" ? "active" : ""}" data-share-theme="daylight">${esc(zh ? "迈阿密暖昼" : "Daylight")}</button>
+              </div>
+              <label class="pv-share-check">
+                <input type="checkbox" id="chk-share-hide-money" />
+                <span>${esc(zh ? "隐藏金额" : "Hide cash")}</span>
+              </label>
+            </div>
+          </div>
+          <div class="pv-share-stage" id="pv-share-stage">
+            <div class="pv-share-loading">${esc(zh ? "正在渲染高清海报…" : "Rendering poster…")}</div>
+          </div>
+          <div class="pv-share-foot">
+            <span class="pv-share-dim tabular-num" id="pv-share-dim">—</span>
+            <div class="pv-share-actions">
+              <button type="button" class="pv-btn-ghost" id="btn-share-copy">${COPY_ICON} <span>${esc(zh ? "复制图片" : "Copy PNG")}</span></button>
+              <button type="button" class="pv-btn-primary" id="btn-share-download">${uiIcons.download} <span>${esc(zh ? "下载高清 PNG" : "Download PNG")}</span></button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+    const modalEl = root.querySelector(".pv-share-modal");
+    const stageEl = root.querySelector("#pv-share-stage");
+    const dimEl = root.querySelector("#pv-share-dim");
+    const copyBtn = root.querySelector("#btn-share-copy");
+    const dlBtn = root.querySelector("#btn-share-download");
+
+    pushOverlay({ id: "progress-share", container: modalEl, onClose: closeOverlayDrawer });
+
+    const refreshPoster = async () => {
+      const seq = ++renderSeq;
+      if (stageEl) stageEl.classList.add("is-rendering");
+      try {
+        const canvas = await renderGta6ShareCard({
+          progressData,
+          saveDetail: sd,
+          activeSave,
+          mode,
+          theme,
+          hideMoney,
+          zh,
+          playerName,
+        });
+        if (seq !== renderSeq) return;
+        currentCanvas = canvas;
+        canvas.className = `pv-share-canvas ${mode === "duo" ? "is-duo" : "is-solo"}`;
+        if (stageEl) {
+          stageEl.innerHTML = "";
+          stageEl.appendChild(canvas);
+          stageEl.classList.remove("is-rendering");
+        }
+        if (dimEl) dimEl.textContent = `${canvas.width} × ${canvas.height} px · PNG`;
+      } catch (err) {
+        if (seq !== renderSeq) return;
+        if (stageEl) {
+          stageEl.innerHTML = `<div class="pv-share-loading">${esc(zh ? "海报渲染失败，请重试" : "Failed to render poster")}</div>`;
+          stageEl.classList.remove("is-rendering");
+        }
+      }
+    };
+
+    root.querySelector("#btn-share-close")?.addEventListener("click", closeOverlayDrawer);
+    root.querySelector("#pv-share-backdrop")?.addEventListener("click", (e) => {
+      if (e.target.id === "pv-share-backdrop") closeOverlayDrawer();
+    });
+
+    root.querySelectorAll("[data-share-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.shareMode || "duo";
+        if (next === mode) return;
+        mode = next;
+        root.querySelectorAll("[data-share-mode]").forEach((b) => {
+          const act = b.dataset.shareMode === mode;
+          b.classList.toggle("active", act);
+          b.setAttribute("aria-selected", act ? "true" : "false");
+        });
+        refreshPoster();
+      });
+    });
+
+    root.querySelectorAll("[data-share-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.shareTheme || "dusk";
+        if (next === theme) return;
+        theme = next;
+        root.querySelectorAll("[data-share-theme]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.shareTheme === theme);
+        });
+        refreshPoster();
+      });
+    });
+
+    root.querySelector("#chk-share-hide-money")?.addEventListener("change", (e) => {
+      hideMoney = Boolean(e.target.checked);
+      refreshPoster();
+    });
+
+    dlBtn?.addEventListener("click", async () => {
+      if (!currentCanvas) return;
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+      const tag = mode === "jason" ? "jason" : mode === "lucia" ? "lucia" : "duo";
+      try {
+        await downloadShareCard(currentCanvas, `PlayVault-GTA6-${tag}-${stamp}.png`);
+        showToast(zh ? "高清档案海报已开始下载" : "Poster PNG downloaded");
+      } catch {
+        showToast(zh ? "下载失败，请右键画布另存为" : "Download failed");
+      }
+    });
+
+    copyBtn?.addEventListener("click", async () => {
+      if (!currentCanvas) return;
+      try {
+        await copyShareCardToClipboard(currentCanvas);
+        showToast(zh ? "已复制高清图片到剪贴板，可直接粘贴分享" : "Poster copied to clipboard");
+      } catch {
+        showToast(zh ? "当前非 HTTPS 环境不支持剪贴板写图，请点右侧「下载高清 PNG」" : "Clipboard image requires HTTPS — use Download PNG");
+      }
+    });
+
+    refreshPoster();
   }
 
   /* ---------------- Spoiler-Safe Dossier Drawers ---------------- */
@@ -1383,11 +1558,29 @@ export function createProgressView({
     const jason = ch.jason || {};
     const lucia = ch.lucia || {};
     const rel = ch.relationship || {};
+    const couple = sd.couple || {};
+    const favorites = sd.favorites || {};
+    const lifestyle = sd.lifestyle || {};
+    const spending = sd.spending || {};
+    const wanted = sd.wanted || {};
+    const schemaVer = Number(sd.schema_ver || 0);
     const cr = sd.career || {};
     const gangOps = sd.gang_operations || [];
     const ledger = sd.bank_ledger || [];
+    const zh = isZh();
 
-    const renderCharBlock = (name, monogram, accentCls, c) => {
+    const fmtTimer = (rawSec) => {
+      const s = Math.max(0, Math.round(Number(rawSec) || 0));
+      if (!s) return "—";
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      if (h > 0) return m > 0 ? (zh ? `${h}小时 ${m}分` : `${h}h ${m}m`) : zh ? `${h}小时` : `${h}h`;
+      if (m > 0) return rem > 0 ? (zh ? `${m}分 ${rem}秒` : `${m}m ${rem}s`) : zh ? `${m}分` : `${m}m`;
+      return zh ? `${rem}秒` : `${rem}s`;
+    };
+
+    const renderCharBlock = (name, monogram, accentCls, c, modeKey) => {
       const totalCash = Number(c.money || 0);
       const bankCash = Number(c.bank || 0);
       const cashOnHand = Math.max(0, totalCash - bankCash);
@@ -1395,17 +1588,17 @@ export function createProgressView({
       return `
       <div class="pv-char-block ${accentCls}">
         <div class="pv-char-top">
-          <div class="pv-char-identity">
+          <button type="button" class="pv-char-identity pv-char-id-btn" data-char-mode="${modeKey}">
             ${
               c.avatar_url
                 ? `<img class="pv-char-avatar" src="${esc(c.avatar_url)}" alt="${esc(name)}" decoding="async" />`
                 : `<div class="pv-char-avatar pv-char-avatar-fallback">${esc(monogram)}</div>`
             }
             <div class="pv-char-id-copy">
-              <div class="pv-char-name">${esc(name)}</div>
-              <div class="pv-char-earned tabular-num">${esc(t("progress.char_earned"))} ${esc(fmtMoney(c.earned))}</div>
+              <div class="pv-char-name">${esc(name)} <span class="pv-char-solo-link">${esc(zh ? "档案 ›" : "Profile ›")}</span></div>
+              <div class="pv-char-earned tabular-num">${esc(t("progress.char_earned"))} ${esc(fmtMoney(c.earned))}${c.playtime_sec ? ` · ${esc(fmtTimer(c.playtime_sec))}` : ""}</div>
             </div>
-          </div>
+          </button>
           <div class="pv-char-money-box">
             <span class="pv-char-money-label">${esc(t("progress.char_money"))}</span>
             <strong class="pv-char-money tabular-num">${esc(fmtMoney(totalCash))}</strong>
@@ -1435,6 +1628,306 @@ export function createProgressView({
         }
       </div>`;
     };
+
+    const renderSoloCharStage = (modeKey) => {
+      const isJason = modeKey === "jason";
+      const c = isJason ? jason : lucia;
+      const otherKey = isJason ? "lucia" : "jason";
+      const fullName = isJason
+        ? zh ? "杰森·杜瓦" : "Jason Duval"
+        : zh ? "露西娅·卡米诺斯" : "Lucia Caminos";
+      const otherShort = isJason ? t("progress.char_lucia") : t("progress.char_jason");
+      const totalCash = Number(c.money || 0);
+      const bankCash = Number(c.bank || 0);
+      const cashOnHand = Math.max(0, totalCash - bankCash);
+      const hasRpg = schemaVer >= 9 && (c.strength_lv || c.cardio_lv || c.focus_lv);
+      const rows = [
+        [zh ? "总资产" : "Total Cash", fmtMoney(totalCash)],
+        [zh ? "游玩时长" : "Playtime", fmtTimer(c.playtime_sec)],
+        [zh ? "银行存款" : "Bank", fmtMoney(bankCash)],
+        [zh ? "随身现金" : "Cash on Hand", fmtMoney(cashOnHand)],
+        [zh ? "生涯收入" : "Total Earned", fmtMoney(c.earned)],
+        [zh ? "生涯花费" : "Total Spent", c.spent ? fmtMoney(c.spent) : "—"],
+        [zh ? "击杀数" : "Kills", Number(c.kills || 0).toLocaleString()],
+        [zh ? "爆头 / 率" : "Headshots", c.kills ? `${Number(c.headshots || 0).toLocaleString()} (${fmtPct(c.headshot_pct)})` : "0"],
+        [zh ? "最远击杀" : "Furthest Kill", c.furthest_kill_m ? `${c.furthest_kill_m} m` : "—"],
+        [zh ? "死亡次数" : "Deaths", Number(c.deaths || 0).toLocaleString()],
+      ];
+      if (schemaVer >= 9) {
+        rows.push([
+          zh ? "参与抢劫" : "Robberies",
+          c.clean_robberies
+            ? `${Number(c.robberies || 0)} (${zh ? "完美" : "clean"} ${c.clean_robberies})`
+            : String(Number(c.robberies || 0)),
+        ]);
+        rows.push([
+          zh ? "通缉 / 最长逃脱" : "Wanted / Longest",
+          c.wanted_times ? `${c.wanted_times} ${zh ? "次" : "×"} · ${fmtTimer(c.wanted_longest_sec)}` : "—",
+        ]);
+      }
+      const favWep = c.favorite_weapon;
+      const favVeh = c.favorite_vehicle;
+      return `
+        <div class="pv-char-solo-card ${isJason ? "char-jason" : "char-lucia"}">
+          <div class="pv-solo-portrait">
+            ${
+              c.avatar_url
+                ? `<img src="${esc(c.avatar_url)}" alt="${esc(fullName)}" decoding="async" />`
+                : `<div class="pv-char-avatar-fallback" style="width:100%;height:100%;font-size:48px">${isJason ? "J" : "L"}</div>`
+            }
+            <div class="pv-solo-portrait-cap">
+              <span>${esc(zh ? "当前持有" : "Current Cash")}</span>
+              <strong class="tabular-num">${esc(fmtMoney(totalCash))}</strong>
+            </div>
+          </div>
+          <div class="pv-solo-sheet">
+            <div class="pv-solo-head">
+              <h3>${esc(fullName)}</h3>
+              <button type="button" class="pv-solo-switch-other" data-char-mode="${otherKey}">
+                ${esc(zh ? `切换 ${otherShort} →` : `Switch to ${otherShort} →`)}
+              </button>
+            </div>
+            <div class="pv-solo-rose-line" aria-hidden="true"></div>
+            ${
+              hasRpg
+                ? `<div class="pv-solo-rpg-row tabular-num">
+                     <span class="pv-rpg-pill">${esc(zh ? "力量" : "Strength")} <strong>Lv.${c.strength_lv || 1}/4</strong></span>
+                     <span class="pv-rpg-pill">${esc(zh ? "有氧" : "Cardio")} <strong>Lv.${c.cardio_lv || 1}/4</strong></span>
+                     <span class="pv-rpg-pill">${esc(zh ? "专注" : "Focus")} <strong>Lv.${c.focus_lv || 1}/4</strong></span>
+                     ${c.workouts ? `<span class="pv-rpg-pill">${esc(zh ? "健身完成" : "Workouts")} <strong>${c.workouts}</strong></span>` : ""}
+                     ${c.health_state ? `<span class="pv-rpg-pill">${esc(zh ? "状态" : "Health")} <strong>${esc(c.health_state === "Healthy" && zh ? "健康" : c.health_state)}</strong></span>` : ""}
+                   </div>`
+                : ""
+            }
+            <dl class="pv-solo-rows tabular-num">
+              ${rows.map(([k, v]) => `<div class="pv-solo-row"><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}
+            </dl>
+            ${
+              favWep || favVeh
+                ? `<div class="pv-solo-favs">
+                     ${
+                       favWep
+                         ? `<button type="button" class="pv-solo-fav-card" data-jump-weapon="${esc(favWep.name || favWep.id || "")}">
+                              ${favWep.image_url ? `<img src="${esc(favWep.image_url)}" alt="" loading="lazy" decoding="async" />` : ""}
+                              <div><span>${esc(zh ? "最爱武器" : "Favorite Weapon")}</span><strong>${esc(favWep.name)}</strong></div>
+                            </button>`
+                         : ""
+                     }
+                     ${
+                       favVeh
+                         ? `<button type="button" class="pv-solo-fav-card" data-jump-vehicle="${esc(favVeh.name || favVeh.id || "")}">
+                              ${favVeh.image_url ? `<img src="${esc(favVeh.image_url)}" alt="" loading="lazy" decoding="async" />` : ""}
+                              <div><span>${esc(zh ? "最爱载具" : "Favorite Vehicle")}</span><strong>${esc(favVeh.name)}</strong></div>
+                            </button>`
+                         : ""
+                     }
+                   </div>`
+                : ""
+            }
+            ${
+              (c.owned_weapons || []).length
+                ? `<div class="pv-char-loadout-line" style="margin-top:12px">
+                     <span class="pv-loadout-key">${esc(t("progress.char_loadout"))}</span>
+                     <span class="pv-loadout-val">${esc(c.owned_weapons.join(" · "))}</span>
+                   </div>`
+                : ""
+            }
+          </div>
+        </div>`;
+    };
+
+    const charStageHtml = `
+      <div class="pv-char-stage">
+        <div class="pv-char-mode-head">
+          <div class="pv-char-mode-bar" role="tablist" aria-label="${esc(zh ? "主角视图切换" : "Protagonist view switcher")}">
+            ${[
+              ["both", zh ? "双人总览" : "Both"],
+              ["jason", t("progress.char_jason")],
+              ["lucia", t("progress.char_lucia")],
+            ]
+              .map(
+                ([id, label]) => `
+              <button type="button" role="tab" aria-selected="${overviewCharMode === id}"
+                class="pv-char-mode-btn ${overviewCharMode === id ? "active" : ""}"
+                data-char-mode="${id}">${esc(label)}</button>`
+              )
+              .join("")}
+          </div>
+          <button type="button" class="pv-share-trigger" id="btn-pv-open-share">
+            ${SHARE_POSTER_ICON}
+            <span>${esc(zh ? "生成分享海报" : "Share Poster")}</span>
+          </button>
+        </div>
+        ${
+          overviewCharMode === "both"
+            ? `<div class="pv-char-grid">
+                 ${renderCharBlock(t("progress.char_jason"), "J", "char-jason", jason, "jason")}
+                 ${renderCharBlock(t("progress.char_lucia"), "L", "char-lucia", lucia, "lucia")}
+               </div>`
+            : renderSoloCharStage(overviewCharMode)
+        }
+      </div>`;
+
+    const favEntries = [
+      ["weapon", zh ? "武器" : "Weapon", favorites.weapon, "weapon"],
+      ["land", zh ? "陆上载具" : "Land Vehicle", favorites.land || favorites.vehicle, "vehicle"],
+      ["water", zh ? "水上载具" : "Water Vehicle", favorites.water, "vehicle"],
+      ["air", zh ? "飞行载具" : "Air Vehicle", favorites.air, "vehicle"],
+      ["radio", zh ? "无线电台" : "Radio Station", favorites.radio, null],
+      ["exercise", zh ? "最爱锻炼" : "Exercise", favorites.exercise, null],
+      ["food", zh ? "最爱食物" : "Food", favorites.food, null],
+      ["drink", zh ? "最爱饮品" : "Drink", favorites.drink, null],
+      ["alcohol", zh ? "最爱酒类" : "Alcohol", favorites.alcohol, null],
+    ].filter(([, , item]) => item && item.name);
+
+    const favoritesCardHtml = favEntries.length
+      ? `
+        <div class="pv-block">
+          <h3 class="pv-block-heading">${esc(zh ? "我的最爱" : "My Favorites")}</h3>
+          <div class="pv-fav-grid">
+            ${favEntries
+              .map(([, label, item, jumpKind]) => {
+                const jumpAttr =
+                  jumpKind === "weapon"
+                    ? `data-jump-weapon="${esc(item.name || item.id || "")}"`
+                    : jumpKind === "vehicle"
+                      ? `data-jump-vehicle="${esc(item.name || item.id || "")}"`
+                      : "";
+                const tag = jumpAttr ? "button" : "div";
+                return `
+                  <${tag} ${jumpAttr ? 'type="button"' : ""} class="pv-fav-card ${jumpAttr ? "clickable" : ""}" ${jumpAttr}>
+                    ${
+                      item.image_url
+                        ? `<div class="pv-fav-thumb"><img src="${esc(item.image_url)}" alt="" loading="lazy" decoding="async" /></div>`
+                        : ""
+                    }
+                    <div class="pv-fav-copy">
+                      <span>${esc(label)}</span>
+                      <strong title="${esc(item.name)}">${esc(item.name)}</strong>
+                    </div>
+                  </${tag}>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
+    const spendTotal = Number(spending.total || 0);
+    const spendSegs = [
+      { key: "vehicles", label: zh ? "载具" : "Vehicles", val: Number(spending.vehicles || 0), cls: "seg-teal" },
+      { key: "weapons", label: zh ? "武器" : "Weapons", val: Number(spending.weapons || 0), cls: "seg-rose" },
+      { key: "appearance", label: zh ? "外观" : "Appearance", val: Number(spending.appearance || 0), cls: "seg-amber" },
+      { key: "food_retail", label: zh ? "饮食零售" : "Retail", val: Number(spending.food_retail || 0), cls: "seg-violet" },
+      { key: "services", label: zh ? "服务" : "Services", val: Number(spending.services || 0), cls: "seg-sky" },
+    ].filter((x) => x.val > 0);
+
+    const personaTags = [];
+    if (Number(couple.holding_hands_sec || 0) >= 60) personaTags.push(zh ? "牵手狂魔" : "Hand-in-Hand");
+    if (Number(lifestyle.zombix || 0) >= 10) personaTags.push(zh ? "僵立停续命派" : "Zombix Regular");
+    if (Number(spending.vehicles || 0) >= Math.max(5000, spendTotal * 0.35)) personaTags.push(zh ? "载具烧钱党" : "Gearhead");
+    if (Number(spending.appearance || 0) >= Math.max(3000, spendTotal * 0.25)) personaTags.push(zh ? "罪城潮人" : "Style Icon");
+    if (Number(lifestyle.shots_fired || 0) >= 500 || Number(spending.weapons || 0) >= Math.max(4000, spendTotal * 0.25)) {
+      personaTags.push(zh ? "火力压制者" : "Heavy Firepower");
+    }
+    if ((Number(jason.workouts || 0) + Number(lucia.workouts || 0)) >= 5) personaTags.push(zh ? "铁馆常客" : "Gym Rat");
+    if (Number(wanted.times_wanted || 0) >= 10 && Number(wanted.busted || 0) === 0) personaTags.push(zh ? "零被捕幽灵" : "Untouchable");
+
+    const lifeChips = [
+      [zh ? "僵立停" : "Zombix", lifestyle.zombix],
+      [zh ? "肾上腺素" : "Adrenaline", lifestyle.adrenaline],
+      [zh ? "防弹衣" : "Armor", lifestyle.armor],
+      [zh ? "食物" : "Food", lifestyle.food],
+      [zh ? "饮品" : "Drink", lifestyle.drink],
+      [zh ? "酒类" : "Alcohol", lifestyle.alcohol],
+      [zh ? "香烟" : "Cigarettes", lifestyle.cigarettes],
+      [zh ? "雪茄" : "Cigars", lifestyle.cigars],
+      [zh ? "电子烟" : "Vape", lifestyle.vape],
+      [zh ? "大麻" : "Weed", lifestyle.weed],
+    ].filter(([, v]) => Number(v || 0) > 0);
+
+    const hasLifeCard = spendTotal > 0 || lifeChips.length > 0 || personaTags.length > 0;
+    const hasWantedCard =
+      Number(wanted.times_wanted || 0) > 0 ||
+      Number(wanted.stars_gained || 0) > 0 ||
+      Number(wanted.longest_chase_sec || 0) > 0;
+
+    const lifeAndWantedHtml =
+      hasLifeCard || hasWantedCard
+        ? `
+          <div class="pv-life-wanted-grid">
+            ${
+              hasLifeCard
+                ? `<div class="pv-fun-card">
+                     <div class="pv-fun-head">
+                       <h4>${esc(zh ? "雷奥奈达生活志" : "Leonida Lifestyle")}</h4>
+                       ${spendTotal > 0 ? `<span class="tabular-num">${esc(zh ? "已追踪消费" : "Tracked spend")} ${esc(fmtMoney(spendTotal))}</span>` : ""}
+                     </div>
+                     ${
+                       personaTags.length
+                         ? `<div class="pv-persona-row">${personaTags.slice(0, 5).map((tg) => `<span class="pv-persona-tag">${esc(tg)}</span>`).join("")}</div>`
+                         : ""
+                     }
+                     ${
+                       spendSegs.length
+                         ? `<div class="pv-spend-box">
+                              <div class="pv-spend-bar">
+                                ${spendSegs.map((s) => `<span class="${s.cls}" style="width:${Math.max(3, (s.val / spendTotal) * 100).toFixed(1)}%" title="${esc(s.label)}: ${esc(fmtMoney(s.val))}"></span>`).join("")}
+                              </div>
+                              <div class="pv-spend-legend tabular-num">
+                                ${spendSegs.map((s) => `<span><i class="${s.cls}"></i>${esc(s.label)} ${esc(fmtMoney(s.val))}</span>`).join("")}
+                              </div>
+                            </div>`
+                         : ""
+                     }
+                     ${
+                       lifeChips.length
+                         ? `<div class="pv-life-chips tabular-num">
+                              ${lifeChips.map(([k, v]) => `<span>${esc(k)} <strong>${Number(v).toLocaleString()}</strong></span>`).join("")}
+                            </div>`
+                         : ""
+                     }
+                   </div>`
+                : ""
+            }
+            ${
+              hasWantedCard
+                ? `<div class="pv-fun-card">
+                     <div class="pv-fun-head">
+                       <h4>${esc(zh ? "通缉与生存高光" : "Wanted & Survival")}</h4>
+                       ${wanted.max_star_evaded ? `<span class="pv-star-badge tabular-num">${esc(zh ? `最高逃脱 ${wanted.max_star_evaded}★` : `Max Evaded ${wanted.max_star_evaded}★`)}</span>` : ""}
+                     </div>
+                     <div class="pv-wanted-grid tabular-num">
+                       <div class="pv-wanted-cell">
+                         <span>${esc(zh ? "累计被通缉" : "Times Wanted")}</span>
+                         <strong>${Number(wanted.times_wanted || 0).toLocaleString()} ${esc(zh ? "次" : "×")}</strong>
+                       </div>
+                       <div class="pv-wanted-cell">
+                         <span>${esc(zh ? "最长逃脱耗时" : "Longest Chase")}</span>
+                         <strong>${esc(fmtTimer(wanted.longest_chase_sec))}</strong>
+                       </div>
+                       <div class="pv-wanted-cell">
+                         <span>${esc(zh ? "逃脱 / 累计星数" : "Stars Evaded / Gained")}</span>
+                         <strong>${Number(wanted.stars_evaded || 0)} / ${Number(wanted.stars_gained || 0)}</strong>
+                       </div>
+                       <div class="pv-wanted-cell">
+                         <span>${esc(zh ? "被捕 · 死亡/被捕损失" : "Busted · Lost Cash")}</span>
+                         <strong>${Number(wanted.busted || 0)} · ${esc(fmtMoney(Number(wanted.lost_on_death || 0) + Number(wanted.lost_on_arrest || 0)))}</strong>
+                       </div>
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>`
+        : "";
+
+    const v9HintHtml =
+      schemaVer > 0 && schemaVer < 9
+        ? `<div class="pv-v9-hint">${esc(
+            zh
+              ? "当前展示为旧版存档缓存；PS5 在线时点右上角「⋯ → 刷新存档」，即可解锁牵手时长、我的最爱、角色 RPG 体能等级、生活志与通缉高光。"
+              : "Showing cached v8 save summary; tap ⋯ → Refresh Saves while PS5 is online to unlock holding-hands time, My Favorites, RPG stats, lifestyle & wanted highlights."
+          )}</div>`
+        : "";
 
     const relScore = Number(rel.score || 0);
     const relPct = Math.min(100, Math.max(0, relScore));
@@ -1489,22 +1982,23 @@ export function createProgressView({
 
         ${metrics.length ? `<div class="pv-metric-strip">${metrics.join("")}</div>` : ""}
 
-        <div class="pv-char-grid">
-          ${renderCharBlock(t("progress.char_jason"), "J", "char-jason", jason)}
-          ${renderCharBlock(t("progress.char_lucia"), "L", "char-lucia", lucia)}
-        </div>
+        ${charStageHtml}
 
         ${
           relScore > 0 || rel.level
             ? (() => {
-                const lv = Math.max(1, Math.min(4, Number(rel.level || 1)));
-                const zh = isZh();
+                // Schema < 9 stored 0-based relationshipLevel (3 = official Lv.4 亡命同行)
+                const rawLv = Number(rel.level || 0);
+                const normalizedLv = schemaVer < 9 && rawLv <= 3 && (relScore >= 100 || rawLv >= 0)
+                  ? Math.min(4, rawLv + 1)
+                  : rawLv;
+                const lv = Math.max(1, Math.min(4, normalizedLv || 1));
                 const tiers = zh
                   ? [
                       { lv: 1, short: "疏离", name: "感情疏离 (Running on Empty)" },
                       { lv: 2, short: "搭档", name: "犯罪搭档 (Partners in Crime)" },
                       { lv: 3, short: "热恋", name: "热恋期 (Crazy in Love)" },
-                      { lv: 4, short: "炙热", name: "炙热羁绊 (Hot Together)" },
+                      { lv: 4, short: "亡命同行", name: "亡命同行 (Hot Together)" },
                     ]
                   : [
                       { lv: 1, short: "Empty", name: "Running on Empty" },
@@ -1513,6 +2007,16 @@ export function createProgressView({
                       { lv: 4, short: "Hot Together", name: "Hot Together" },
                     ];
                 const curTier = tiers[lv - 1] || tiers[0];
+                const jSec = Number(couple.jason_time_sec || jason.playtime_sec || 0);
+                const lSec = Number(couple.lucia_time_sec || lucia.playtime_sec || 0);
+                const splitTotal = jSec + lSec;
+                const jPct = splitTotal > 0 ? Math.round((jSec / splitTotal) * 100) : 50;
+                const coupleChips = [
+                  [zh ? "牵手时长" : "Holding Hands", couple.holding_hands_sec ? fmtTimer(couple.holding_hands_sec) : ""],
+                  [zh ? "共同游玩" : "Together", couple.together_time_sec ? fmtTimer(couple.together_time_sec) : ""],
+                  [zh ? "共同抢劫" : "Joint Robberies", couple.joint_robberies ? `${couple.joint_robberies} ${zh ? "次" : "×"}` : ""],
+                  [zh ? "共同袭点" : "Joint Raids", couple.joint_gang_ops ? `${couple.joint_gang_ops} ${zh ? "次" : "×"}` : ""],
+                ].filter(([, val]) => Boolean(val));
                 return `
                   <div class="pv-bond-card">
                     <div class="pv-bond-head">
@@ -1533,12 +2037,30 @@ export function createProgressView({
                         )
                         .join("")}
                     </div>
+                    ${
+                      splitTotal > 0
+                        ? `<div class="pv-couple-split tabular-num">
+                             <div class="pv-couple-split-labels">
+                               <span>${esc(t("progress.char_jason"))} <strong>${jPct}%</strong> · ${esc(fmtTimer(jSec))}</span>
+                               <span>${esc(t("progress.char_lucia"))} <strong>${100 - jPct}%</strong> · ${esc(fmtTimer(lSec))}</span>
+                             </div>
+                             <div class="pv-couple-split-bar"><span style="width:${jPct}%"></span></div>
+                           </div>`
+                        : ""
+                    }
+                    ${
+                      coupleChips.length
+                        ? `<div class="pv-couple-chips tabular-num">
+                             ${coupleChips.map(([k, v]) => `<span>${esc(k)} <strong>${esc(v)}</strong></span>`).join("")}
+                           </div>`
+                        : ""
+                    }
                     <details class="pv-bond-guide">
                       <summary>${esc(zh ? "羁绊机制与结局影响（无剧透）" : "Bond mechanics & ending impact (spoiler-free)")}</summary>
                       <div class="pv-bond-guide-body">
                         <p><strong>${esc(zh ? "结局影响" : "Endings")}：</strong>${esc(
                           zh
-                            ? "满级 Lv.4「炙热羁绊」是解锁最佳真结局的关键条件之一（另需保持专业犯罪档案与充足家庭存款）；若在第 5 章前跌至 Lv.1–2，将触发关系破裂/分道扬镳分支。"
+                            ? "满级 Lv.4「亡命同行」是解锁最佳真结局的关键条件之一（另需保持专业犯罪档案与充足家庭存款）；若在第 5 章前跌至 Lv.1–2，将触发关系破裂/分道扬镳分支。"
                             : "Max Lv.4 (Hot Together) is required for the best true ending (alongside a Professional criminal profile and sufficient shared savings). Dropping to Lv.1–2 by Chapter 5 unlocks the Breakup branch."
                         )}</p>
                         <p><strong>${esc(zh ? "如何提升" : "How to raise")}：</strong>${esc(
@@ -1552,6 +2074,10 @@ export function createProgressView({
               })()
             : ""
         }
+
+        ${v9HintHtml}
+        ${favoritesCardHtml}
+        ${lifeAndWantedHtml}
 
         ${
           sd.completion?.breakdown && Object.keys(sd.completion.breakdown).length
@@ -2988,6 +3514,50 @@ export function createProgressView({
       jumpTab("cheats");
     });
     containerEl?.querySelector("#btn-pv-goto-goals")?.addEventListener("click", () => jumpTab("tasks", "goals"));
+
+    containerEl?.querySelectorAll("[data-char-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.charMode || "both";
+        if (next === overviewCharMode) return;
+        overviewCharMode = next;
+        renderTabSection();
+      });
+    });
+
+    containerEl?.querySelector("#btn-pv-open-share")?.addEventListener("click", () => {
+      const initMode = overviewCharMode === "jason" || overviewCharMode === "lucia" ? overviewCharMode : "duo";
+      openShareCardModal(sd, initMode);
+    });
+
+    containerEl?.querySelectorAll("[data-jump-weapon]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = (btn.dataset.jumpWeapon || "").toLowerCase();
+        if (!key) return;
+        const list = sd?.weapons || [];
+        const match = list.find(
+          (w) =>
+            (w.name || "").toLowerCase() === key ||
+            (w.id || "").toLowerCase() === key ||
+            (w.name || "").toLowerCase().includes(key)
+        );
+        if (match) openWeaponDossier(match);
+      });
+    });
+
+    containerEl?.querySelectorAll("[data-jump-vehicle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = (btn.dataset.jumpVehicle || "").toLowerCase();
+        if (!key) return;
+        const list = sd?.vehicles?.items || [];
+        const match = list.find(
+          (v) =>
+            (v.name || "").toLowerCase() === key ||
+            (v.model || "").toLowerCase() === key ||
+            (v.name || "").toLowerCase().includes(key)
+        );
+        if (match) openVehicleDossier(match);
+      });
+    });
 
     const byTid = new Map((progressData?.trackers || []).map((x) => [x.trophy_id, x]));
     containerEl?.querySelectorAll("[data-open-nextup]").forEach((btn) => {

@@ -27,7 +27,7 @@ from .report import CODE_BLOCK_KEY, SCRIPT_BLOCK_KEY, _block_bodies
 _VEHICLE_DISCOVERED_TOTAL_HASH = "74b31be3"
 _ANIMAL_DISCOVERED_TOTAL_HASH = "4fa68fa3"
 _GTA6_FOG_REGIONS_TOTAL = 889
-GTA6_SAVE_SCHEMA_VER = 8
+GTA6_SAVE_SCHEMA_VER = 9
 
 # Confirmed totalprogressmade qualifier hashes (section 0635cbd9, scope story000)
 _PROGRESS_BREAKDOWN_KEYS = (
@@ -308,6 +308,91 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
                 return val
         return default
 
+    def qualified_stat(base: str, qh: str, scope: str = "story000", default: Any = 0) -> Any:
+        target = (qh or "").lower()
+        for ih, _sh, sn, val in stats_by_base.get(base, ()):
+            if ih == target and sn == scope:
+                return val
+        return default
+
+    def _to_sec(val: Any) -> int:
+        v = float(val or 0)
+        if v <= 0:
+            return 0
+        # GTA VI stores most timers in milliseconds (*timems), guard against seconds
+        return int(round(v / 1000.0)) if v >= 1000 else int(round(v))
+
+    veh_by_hash: dict[str, str] = {}
+    veh_model_by_name: dict[str, str] = {}
+    for vc in db.vehicle_catalog:
+        vname = _format_vehicle_name(vc["name"])
+        if vname and vc.get("model"):
+            veh_model_by_name[vname.lower()] = vc["model"]
+            veh_model_by_name[vc["name"].lower()] = vc["model"]
+        if vc.get("model_hash"):
+            veh_by_hash[vc["model_hash"]] = vname
+        if vc.get("compendium_key"):
+            veh_by_hash[vc["compendium_key"]] = vname
+
+    # Verified favoriteid consumable hashes confirmed against PS5 in-game My Favorites screen
+    _FAV_CONSUMABLE_VERIFIED: dict[str, str] = {
+        "4406fed0": "Apple",
+        "65136655": "Sprunk Soda",
+        "82fd0b7d": "Patriot Beer",
+    }
+
+    def _resolve_hash_label(hv: str, is_vehicle: bool = False) -> tuple[str, str]:
+        if not hv or hv == "00000000":
+            return "", ""
+        name = ""
+        model = ""
+        if is_vehicle:
+            name = veh_by_hash.get(hv) or ""
+            if not name:
+                vent = db.entry("vehicle_display_names", hv)
+                if vent:
+                    name = _format_vehicle_name(vent.label or vent.name)
+        if not name:
+            ent = db.entry("items", hv)
+            if ent:
+                name = ent.label or _WEAPON_FALLBACK_NAMES.get(ent.name) or _humanize_slug(ent.name, "weaponspec_")
+        if not name:
+            for tbl in ("text_ids", "robberies", "game_data", "suffix_text_ids"):
+                ent = db.entry(tbl, hv)
+                if ent:
+                    raw_n = ent.label or ent.name
+                    if raw_n and not raw_n.startswith("0x"):
+                        name = raw_n if ent.label else _humanize_slug(raw_n)
+                        break
+        if not name:
+            name = _FAV_CONSUMABLE_VERIFIED.get(hv, "")
+        if name and is_vehicle:
+            model = veh_model_by_name.get(name.lower(), "")
+        return name, model
+
+    def resolve_favorite(qh: str, scope: str = "story000", is_vehicle: bool = False) -> dict | None:
+        # GTA VI stores display text hash in favoritelabel (text_ids/items) and internal id in favoriteid
+        for base_name in ("favoritelabel", "favoriteid"):
+            raw_v = qualified_stat(base_name, qh, scope, 0)
+            if raw_v in (None, 0, "", False):
+                continue
+            hv = f"{raw_v & 0xFFFFFFFF:08x}" if isinstance(raw_v, int) else (normalize_hash(raw_v) or "")
+            name, model = _resolve_hash_label(hv, is_vehicle=is_vehicle)
+            if name:
+                out = {"name": name, "hash": hv}
+                if model:
+                    out["model"] = model
+                return out
+        return None
+
+    def resolve_station(base_name: str, scope: str = "story000") -> dict | None:
+        raw_v = general_stat(base_name, scope, 0)
+        if raw_v in (None, 0, "", False):
+            return None
+        hv = f"{raw_v & 0xFFFFFFFF:08x}" if isinstance(raw_v, int) else (normalize_hash(raw_v) or "")
+        name, _ = _resolve_hash_label(hv, is_vehicle=False)
+        return {"name": name, "hash": hv} if name else None
+
     # 3. Owned weapons history per character container (Inventories 0xd3f59a5e)
     inv_blk = first_code("d3f59a5e")
     inv_list = inv_blk.get("Inventories") if isinstance(inv_blk.get("Inventories"), list) else []
@@ -447,11 +532,31 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
 
     # 5. Dual Protagonists (Jason & Lucia) + Relationship (PlayerCharacter 0x22a87829)
     pc = first_code("22a87829")
+    raw_rel_lv = pc.get("relationshipLevel")
+    rel_score = int(pc.get("relationship") or 0)
+    # GTA VI stores relationshipLevel 0-based (0..3 -> display 1/4..4/4)
+    rel_display_lv = min(4, max(1, int(raw_rel_lv) + 1)) if raw_rel_lv is not None else (4 if rel_score >= 100 else 1)
     relationship = {
-        "score": int(pc.get("relationship") or 0),
-        "level": int(pc.get("relationshipLevel") or 0),
+        "score": rel_score,
+        "level": rel_display_lv,
         "cap": int(pc.get("relationshipScriptCap") or 100),
     }
+
+    _SPEND_VEHICLES_QHS = ("09235861", "eaa1daf8", "da9f6448", "eef65fe1", "f29e8ad2", "e6657b17")
+    _SPEND_WEAPONS_QHS = ("803e392c", "6c6d502c", "125b4637", "72e6ef74", "b6ac7163", "c52b5a8b")
+    _SPEND_APPEARANCE_QHS = ("d244e9cb", "864b03ae", "cbaaacff", "53a1ec2c", "0980b953", "1b2ae76c", "f7df3bd4")
+    _SPEND_RETAIL_QHS = ("a34b1939", "a3855b81", "543652ce", "7d6ba517", "dbdb757b", "12e74b83", "e7c56e9c")
+    _SPEND_SERVICES_QHS = ("0787d01e", "3c364b57", "8d127bce", "08dcb100", "57c2e5f7", "1a10b2a1", "07b3c2bf", "a9698a9f", "7a51a424", "82463c37")
+    _SPEND_ALL_QHS = _SPEND_VEHICLES_QHS + _SPEND_WEAPONS_QHS + _SPEND_APPEARANCE_QHS + _SPEND_RETAIL_QHS + _SPEND_SERVICES_QHS
+
+    def _sum_spend(scope: str, qhs: tuple[str, ...] = _SPEND_ALL_QHS) -> int:
+        total = 0
+        for ih, _sh, sn, val in stats_by_base.get("lifetimemoneyspent", ()):
+            if sn != scope or not isinstance(val, (int, float)) or val <= 0:
+                continue
+            if ih in qhs:
+                total += int(val)
+        return total
 
     def build_char(scope: str, owned_hashes: set[str]) -> dict:
         cash_total = int(general_stat("moneyownednow", scope, 0) or 0)
@@ -463,15 +568,34 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
             ent = db.entry("items", ih)
             if ent and ent.name not in _SKIP_WEAPONS and ent.name.startswith("weaponspec_"):
                 owned_names.append(ent.label or _WEAPON_FALLBACK_NAMES.get(ent.name) or _humanize_slug(ent.name, "weaponspec_"))
+        str_ups = int(qualified_stat("numlevelups", "ba36579a", scope, 0) or 0)
+        car_ups = int(qualified_stat("numlevelups", "151fa137", scope, 0) or 0)
+        foc_ups = int(qualified_stat("numlevelups", "e391e9e5", scope, 0) or 0)
+        fav_wep = resolve_favorite("e68a4a98", scope, is_vehicle=False)
+        fav_veh = resolve_favorite("dd245b9c", scope, is_vehicle=True)
+        health_ent = resolve_favorite("8870468e", scope, is_vehicle=False)
         return {
             "money": cash_total,
             "bank": bank_val,
             "earned": int(general_stat("lifetimemoneyearned", scope, 0) or 0),
+            "spent": _sum_spend(scope),
+            "playtime_sec": _to_sec(general_stat("totalplayingtimems", scope, 0)),
             "kills": kills,
             "headshots": hs,
             "headshot_pct": round((hs / kills) * 100.0, 1) if kills > 0 else 0.0,
             "deaths": int(general_stat("deaths", scope, 0) or 0),
             "furthest_kill_m": round(float(general_stat("furthestkill", scope, 0.0) or 0.0), 1),
+            "workouts": int(general_stat("numworkoutscompleted", scope, 0) or 0),
+            "strength_lv": min(4, max(1, 1 + str_ups)),
+            "cardio_lv": min(4, max(1, 1 + car_ups)),
+            "focus_lv": min(4, max(1, 1 + foc_ups)),
+            "health_state": health_ent["name"] if health_ent else "",
+            "robberies": int(qualified_stat("robbed", "dbe4bf79", scope, 0) or 0),
+            "clean_robberies": int(qualified_stat("robbed", "61cf93d6", scope, 0) or 0),
+            "wanted_times": int(qualified_stat("reachedwantedlevel", "d52465d7", scope, 0) or 0),
+            "wanted_longest_sec": _to_sec(qualified_stat("longesttimeinwantedlevel", "df3407b5", scope, 0)),
+            "favorite_weapon": fav_wep,
+            "favorite_vehicle": fav_veh,
             "owned_weapons": sorted(set(owned_names)),
         }
 
@@ -479,6 +603,69 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         "jason": build_char("charjason", jason_owned_hashes),
         "lucia": build_char("charlucia", lucia_owned_hashes),
         "relationship": relationship,
+    }
+
+    couple = {
+        "total_time_sec": _to_sec(general_stat("totalplayingtimems", "story000", 0)),
+        "jason_time_sec": characters["jason"]["playtime_sec"],
+        "lucia_time_sec": characters["lucia"]["playtime_sec"],
+        "together_time_sec": _to_sec(general_stat("totalplayingtimems", "withpartnerfreeroam", 0)),
+        "holding_hands_sec": _to_sec(qualified_stat("totalplayingtimems", "1c857fcb", "story000", 0)),
+        "joint_robberies": int(qualified_stat("robbed", "dbe4bf79", "withpartner", 0) or 0),
+        "joint_gang_ops": int(qualified_stat("successfulhits", "336165a1", "withpartner", 0) or 0),
+        "gym_memberships": int(general_stat("gymmembershipowned", "story000", 0) or 0),
+    }
+
+    favorites = {
+        "radio": resolve_station("mostfavoritestation", "story000"),
+        "weapon": resolve_favorite("e68a4a98", "story000", is_vehicle=False),
+        "vehicle": resolve_favorite("dd245b9c", "story000", is_vehicle=True),
+        "land": resolve_favorite("8b00064c", "story000", is_vehicle=True),
+        "water": resolve_favorite("001db47a", "story000", is_vehicle=True),
+        "air": resolve_favorite("4538c3b2", "story000", is_vehicle=True),
+        "exercise": resolve_favorite("45ee0036", "story000", is_vehicle=False),
+        "food": resolve_favorite("a34b1939", "story000", is_vehicle=False),
+        "drink": resolve_favorite("543652ce", "story000", is_vehicle=False),
+        "alcohol": resolve_favorite("003bdf3c", "story000", is_vehicle=False),
+    }
+
+    lifestyle = {
+        "zombix": int(qualified_stat("numused", "12e74b83", "story000", 0) or 0),
+        "adrenaline": int(qualified_stat("numused", "dc517de9", "story000", 0) or 0),
+        "armor": int(qualified_stat("numtimesused", "72e6ef74", "story000", 0) or 0),
+        "food": int(qualified_stat("numconsumed", "a34b1939", "story000", 0) or 0),
+        "drink": int(qualified_stat("numconsumed", "543652ce", "story000", 0) or 0),
+        "alcohol": int(qualified_stat("numconsumed", "003bdf3c", "story000", 0) or 0),
+        "cigarettes": int(qualified_stat("numused", "35884494", "story000", 0) or 0),
+        "cigars": int(qualified_stat("numused", "cf7bbf34", "story000", 0) or 0),
+        "weed": int(qualified_stat("numused", "d93d54af", "story000", 0) or 0),
+        "vape": int(qualified_stat("numused", "57bdaca7", "story000", 0) or 0),
+        "shots_fired": int(qualified_stat("numused", "125b4637", "story000", 0) or 0),
+    }
+
+    spending = {
+        "vehicles": _sum_spend("story000", _SPEND_VEHICLES_QHS),
+        "weapons": _sum_spend("story000", _SPEND_WEAPONS_QHS),
+        "appearance": _sum_spend("story000", _SPEND_APPEARANCE_QHS),
+        "food_retail": _sum_spend("story000", _SPEND_RETAIL_QHS),
+        "services": _sum_spend("story000", _SPEND_SERVICES_QHS),
+    }
+    spending["total"] = sum(spending.values())
+
+    evaded_by_star = [
+        int(qualified_stat("evadedwantedlevel", qh, "story000", 0) or 0)
+        for qh in ("d52465d7", "0655c839", "b87eac8c", "7e12b7b1", "66a188cf")
+    ]
+    wanted = {
+        "times_wanted": int(qualified_stat("reachedwantedlevel", "d52465d7", "story000", 0) or 0),
+        "stars_gained": int(qualified_stat("reachedwantedlevel", "df3407b5", "story000", 0) or 0),
+        "stars_evaded": int(qualified_stat("evadedwantedlevel", "df3407b5", "story000", 0) or 0),
+        "evaded_by_star": evaded_by_star,
+        "max_star_evaded": max((i + 1 for i, c in enumerate(evaded_by_star) if c > 0), default=0),
+        "longest_chase_sec": _to_sec(qualified_stat("longesttimeinwantedlevel", "df3407b5", "story000", 0)),
+        "busted": int(general_stat("busted", "story000", 0) or 0),
+        "lost_on_death": int(qualified_stat("lifetimemoneylost", "37a41bb6", "story000", 0) or 0),
+        "lost_on_arrest": int(qualified_stat("lifetimemoneylost", "91f9a755", "story000", 0) or 0),
     }
 
     # 6. Vehicle Compendium by Class + Individual Discovered/Undiscovered Vehicles
@@ -888,6 +1075,11 @@ def extract_gta6_save_summary(raw_or_decoded: bytes | DecodedSave, db: HashDb | 
         "valid": bool(decoded.ok),
         "game_clock": game_clock,
         "characters": characters,
+        "couple": couple,
+        "favorites": favorites,
+        "lifestyle": lifestyle,
+        "spending": spending,
+        "wanted": wanted,
         "career": career,
         "completion": completion,
         "compendium_summary": compendium_summary,
